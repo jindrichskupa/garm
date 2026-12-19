@@ -3,6 +3,9 @@ package session
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -209,5 +212,69 @@ func TestGrantExpiredAtUsesWallClock(t *testing.T) {
 	}
 	if !g.ExpiredAt(base.Round(0)) {
 		t.Fatal("expected grant to be expired against stripped wall clock")
+	}
+}
+
+func TestStatePersistenceAcrossRestart(t *testing.T) {
+	now := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+	statePath := filepath.Join(t.TempDir(), "state.json")
+
+	// 1. First manager creates two sessions (one alive PID, one dead PID) and persists state.
+	mgr1 := testManager(t, &now)
+	alive := map[int]bool{2001: true, 2002: false}
+	mgr1.SetPIDChecker(func(pid int) bool { return alive[pid] })
+	if n, err := mgr1.SetStateFile(statePath); err != nil || n != 0 {
+		t.Fatalf("initial SetStateFile: n=%d err=%v", n, err)
+	}
+
+	sAlive, err := mgr1.Create(CreateRequest{Label: "surviving", PID: 2001, Allow: []string{"scroll"}, TTL: 30 * time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sDead, err := mgr1.Create(CreateRequest{Label: "exited", PID: 2002, Allow: []string{"scroll"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify file permissions (0600) and zero plaintext token leakage.
+	info, err := os.Stat(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 state file, got %o", info.Mode().Perm())
+	}
+	raw, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), sAlive.Token) || strings.Contains(string(raw), sDead.Token) {
+		t.Fatalf("state file must never contain plaintext tokens!")
+	}
+
+	// 2. Second manager starts fresh from statePath (simulating `garm serve` restart / upgrade).
+	mgr2 := testManager(t, &now)
+	mgr2.SetPIDChecker(func(pid int) bool { return alive[pid] })
+	restored, err := mgr2.SetStateFile(statePath)
+	if err != nil {
+		t.Fatalf("restore SetStateFile failed: %v", err)
+	}
+	if restored != 1 {
+		t.Fatalf("expected 1 alive session restored (dead PID reaped), got %d", restored)
+	}
+
+	// Surviving session still authenticates with its original token and keeps its grant.
+	got, err := mgr2.Authenticate(sAlive.Token)
+	if err != nil || got.ID != sAlive.Session.ID {
+		t.Fatalf("surviving token failed after restart: %v (%v)", got, err)
+	}
+	pol, _, err := mgr2.Authorize(got.ID, "aws", "scroll")
+	if err != nil || pol != config.PolicyAllow {
+		t.Fatalf("surviving grant failed after restart: %s (%v)", pol, err)
+	}
+
+	// Dead PID session was reaped on restore.
+	if _, err := mgr2.Authenticate(sDead.Token); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected dead PID token to be unauthorized after restore, got %v", err)
 	}
 }

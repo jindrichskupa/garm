@@ -71,6 +71,7 @@ type Config struct {
 	AgentSocket   string     `yaml:"agent_socket"`
 	AgentHTTP     string     `yaml:"agent_http"`
 	AdminSocket   string     `yaml:"admin_socket"`
+	StateFile     string     `yaml:"state_file"`
 	DefaultPolicy Policy     `yaml:"default_policy"`
 	AskTimeout    Duration   `yaml:"ask_timeout"`
 	AWS           AWSConfig  `yaml:"aws"`
@@ -133,6 +134,7 @@ func DefaultConfig() *Config {
 		AgentSocket:   ExpandPath("~/.local/state/garm/agent.sock"),
 		AgentHTTP:     "127.0.0.1:17492",
 		AdminSocket:   ExpandPath("~/.local/state/garm/admin.sock"),
+		StateFile:     ExpandPath("~/.local/state/garm/state.json"),
 		DefaultPolicy: PolicyDeny,
 		AskTimeout:    Duration{Duration: 45 * time.Second},
 		AWS: AWSConfig{
@@ -187,6 +189,9 @@ func Parse(data []byte) (*Config, error) {
 	if _, ok := rawMap["agent_http"]; !ok {
 		cfg.AgentHTTP = "127.0.0.1:17492"
 	}
+	if _, ok := rawMap["state_file"]; !ok {
+		cfg.StateFile = "~/.local/state/garm/state.json"
+	}
 
 	cfg.applyDefaultsAndExpand()
 	if err := cfg.Validate(); err != nil {
@@ -211,6 +216,9 @@ func (c *Config) applyDefaultsAndExpand() {
 
 	c.AgentSocket = ExpandPath(c.AgentSocket)
 	c.AdminSocket = ExpandPath(c.AdminSocket)
+	if c.StateFile != "" {
+		c.StateFile = ExpandPath(c.StateFile)
+	}
 
 	if c.AWS.Backend == "" {
 		c.AWS.Backend = "credsd"

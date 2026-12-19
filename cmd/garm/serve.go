@@ -51,6 +51,15 @@ func newServeCmd(opts *rootOpts) *cobra.Command {
 
 			reg := provider.NewRegistry(awsprov.New(cfg.AWS))
 			mgr := session.NewManager(cfg, reg)
+			restored := 0
+			if cfg.StateFile != "" {
+				n, err := mgr.SetStateFile(cfg.StateFile)
+				if err != nil {
+					logger.Warn("failed to load state file (starting fresh)", "path", cfg.StateFile, "err", err)
+				} else {
+					restored = n
+				}
+			}
 			srv := server.New(cfg, mgr, reg)
 
 			initialAdminSock := cfg.AdminSocket
@@ -127,6 +136,8 @@ func newServeCmd(opts *rootOpts) *cobra.Command {
 
 			logger.Info("garmd started",
 				"config", cfgPath,
+				"state_file", cfg.StateFile,
+				"restored_sessions", restored,
 				"admin_socket", cfg.AdminSocket,
 				"agent_socket", cfg.AgentSocket,
 				"agent_http", srv.BoundAgentHTTP(),

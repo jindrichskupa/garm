@@ -154,7 +154,9 @@ type Manager struct {
 	now      func() time.Time
 	pidAlive func(int) bool
 
+	saveMu    sync.Mutex
 	mu        sync.RWMutex
+	stateFile string
 	sessions  map[string]*Session
 	byToken   map[[32]byte]string
 	asks      map[string]*pendingAskEntry
@@ -345,6 +347,7 @@ func (m *Manager) Create(req CreateRequest) (*CreateResult, error) {
 	snapshot := sess.Clone()
 	m.mu.Unlock()
 
+	m.persistState()
 	m.broadcast(ev)
 	return &CreateResult{
 		Session: snapshot,
@@ -436,6 +439,7 @@ func (m *Manager) Delete(ref, reason string) (*Session, error) {
 	snapshot := sess.Clone()
 	m.mu.Unlock()
 
+	m.persistState()
 	m.broadcast(ev)
 	return snapshot, nil
 }
@@ -466,6 +470,7 @@ func (m *Manager) SetPaused(ref string, paused *bool) (*Session, error) {
 	snapshot := sess.Clone()
 	m.mu.Unlock()
 
+	m.persistState()
 	m.broadcast(ev)
 	return snapshot, nil
 }
@@ -506,6 +511,7 @@ func (m *Manager) Grant(ref, prov, prof string, policy config.Policy, ttl time.D
 	snapshot := sess.Clone()
 	m.mu.Unlock()
 
+	m.persistState()
 	m.broadcast(ev)
 	return snapshot, &gcp, nil
 }
@@ -533,6 +539,7 @@ func (m *Manager) RevokeGrant(ref, prov, prof string) (*Session, error) {
 	snapshot := sess.Clone()
 	m.mu.Unlock()
 
+	m.persistState()
 	m.broadcast(ev)
 	return snapshot, nil
 }
@@ -723,6 +730,9 @@ func (m *Manager) ResolveAsk(askID string, decision AskDecision, ttl time.Durati
 	select {
 	case entry.ch <- res:
 	default:
+	}
+	if decision == AskAllow {
+		m.persistState()
 	}
 	m.broadcast(ev)
 	return entry.ask, nil
