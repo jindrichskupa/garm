@@ -43,8 +43,9 @@ func (m *Model) View() string {
 		mainHeight = max(6, mainHeight-min(len(m.asks)+3, 6))
 	}
 
-	leftW := max(28, (width-4)/2)
-	rightW := max(28, width-leftW-4)
+	contentW := width - 2
+	leftW := max(28, (contentW-2)/2)
+	rightW := max(28, contentW-leftW-2)
 
 	sessPane := m.renderSessionsPane(leftW, mainHeight)
 	profPane := m.renderProfilesPane(rightW, mainHeight)
@@ -52,7 +53,7 @@ func (m *Model) View() string {
 
 	// 5. Audit log pane.
 	auditRows := max(4, height-lipgloss.Height(strings.Join(sections, "\n"))-4)
-	sections = append(sections, m.renderAuditPane(width-2, auditRows))
+	sections = append(sections, m.renderAuditPane(contentW, auditRows))
 
 	// 6. Flash message + keybinding legend.
 	if m.flash != "" {
@@ -188,12 +189,15 @@ func (m *Model) renderSessionsPane(width, height int) string {
 			if age < 0 {
 				age = 0
 			}
-			row := fmt.Sprintf("%s%s %-16s pid:%-6d allow:%d %s",
-				cursor, state, truncate(s.Label, 16), s.PID, allowCount, age)
+			// Truncate plain text before styling so ANSI escape codes don't skew visible width.
+			meta := fmt.Sprintf("%-16s pid:%-6d allow:%d  %s",
+				truncate(s.Label, 16), s.PID, allowCount, age)
+			meta = truncate(meta, max(10, width-8))
+			row := fmt.Sprintf("%s%s %s", cursor, state, meta)
 			if i == m.selectedSess {
-				lines = append(lines, m.styles.selectedRow.Render(truncate(row, width-4)))
+				lines = append(lines, m.styles.selectedRow.Render(row))
 			} else {
-				lines = append(lines, m.styles.normalRow.Render(truncate(row, width-4)))
+				lines = append(lines, m.styles.normalRow.Render(row))
 			}
 		}
 	}
@@ -350,13 +354,13 @@ func (m *Model) formatAuditLine(ev session.AuditEvent, maxW int) string {
 
 func (m *Model) renderFooter() string {
 	keys := []string{
-		"tab: switch pane",
+		"tab: pane",
 		"↑/↓: select",
-		"space: toggle profile",
-		"m: cycle allow/ask/deny",
-		"p: pause/resume",
+		"space: toggle",
+		"m: allow/ask/deny",
+		"p: pause",
 		"x: revoke",
-		"a/1/o/d: approve/15m/once/deny ask",
+		"a/1/o/d: ask",
 		"r: refresh",
 		"q: quit",
 	}

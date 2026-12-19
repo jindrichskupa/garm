@@ -2,6 +2,10 @@
 
 `garm` brokers short-lived cloud credentials per running coding-agent session (e.g. Claude Code, Antigravity) with per-session allowlists, TTL caps, just-in-time (`ask`) approval, instant kill-switch (`pause` / `revoke`), live config reload, and audit logging — keeping `credsd` and `~/.aws` completely outside the agent's sandbox.
 
+![garm ui — JIT approval, expired SSO alert, live sessions and audit log](docs/images/garm-ui-ask.png)
+
+![garm ui — per-session profile checkboxes and TTL countdowns](docs/images/garm-ui-profiles.png)
+
 ## Architecture
 
 - **Agent Plane** (`~/.local/state/garm/agent.sock` + optional `127.0.0.1:17492`):
