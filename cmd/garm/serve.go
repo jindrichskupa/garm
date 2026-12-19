@@ -53,9 +53,24 @@ func newServeCmd(opts *rootOpts) *cobra.Command {
 			reg := provider.NewRegistry(awsprov.New(cfg.AWS))
 			mgr := session.NewManager(cfg, reg)
 			notifier := notify.New(cfg.Notifications, func(err error) {
-				logger.Warn("ask notification failed", "err", err)
+				logger.Warn("notification failed", "err", err)
+			})
+			notifier.SetAskResolver(func(askID string, decision session.AskDecision, ttl time.Duration) error {
+				_, err := mgr.ResolveAsk(askID, decision, ttl)
+				return err
 			})
 			mgr.SetAskNotifier(notifier.NotifyAskAsync)
+
+			restoredAudit := 0
+			if cfg.AuditFile != "" {
+				n, err := mgr.SetAuditFile(cfg.AuditFile)
+				if err != nil {
+					logger.Warn("failed to load audit file", "path", cfg.AuditFile, "err", err)
+				} else {
+					restoredAudit = n
+				}
+			}
+
 			restored := 0
 			if cfg.StateFile != "" {
 				n, err := mgr.SetStateFile(cfg.StateFile)
@@ -65,7 +80,20 @@ func newServeCmd(opts *rootOpts) *cobra.Command {
 					restored = n
 				}
 			}
+
+			var cfgMu sync.RWMutex
+			activeCfg := cfg
+
 			srv := server.New(cfg, mgr, reg)
+			srv.SetCredErrorHook(func(sess *session.Session, prov, prof string, err error) {
+				if !notify.IsLoginExpiredError(err) {
+					return
+				}
+				cfgMu.RLock()
+				cur := activeCfg
+				cfgMu.RUnlock()
+				notifier.NotifyLoginExpiredAsync(sess.Label, prov, prof, notify.LoginHint(cur, prov, prof))
+			})
 
 			initialAdminSock := cfg.AdminSocket
 			initialAgentSock := cfg.AgentSocket
@@ -101,6 +129,9 @@ func newServeCmd(opts *rootOpts) *cobra.Command {
 				mgr.UpdateConfig(newCfg)
 				notifier.UpdateConfig(newCfg.Notifications)
 				srv.UpdateConfig(newCfg)
+				cfgMu.Lock()
+				activeCfg = newCfg
+				cfgMu.Unlock()
 
 				logger.Info("config reloaded",
 					"path", cfgPath,
@@ -144,6 +175,9 @@ func newServeCmd(opts *rootOpts) *cobra.Command {
 				"config", cfgPath,
 				"state_file", cfg.StateFile,
 				"restored_sessions", restored,
+				"audit_file", cfg.AuditFile,
+				"restored_audit", restoredAudit,
+				"notify_mode", cfg.Notifications.EffectiveMode(),
 				"admin_socket", cfg.AdminSocket,
 				"agent_socket", cfg.AgentSocket,
 				"agent_http", srv.BoundAgentHTTP(),

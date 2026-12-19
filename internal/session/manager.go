@@ -155,8 +155,10 @@ type Manager struct {
 	pidAlive func(int) bool
 
 	saveMu      sync.Mutex
+	auditMu     sync.Mutex
 	mu          sync.RWMutex
 	stateFile   string
+	auditFile   string
 	askNotifier func(PendingAsk)
 	sessions    map[string]*Session
 	byToken     map[[32]byte]string
@@ -878,6 +880,7 @@ func (m *Manager) appendAuditLocked(ev AuditEvent) AuditEvent {
 }
 
 func (m *Manager) broadcast(ev AuditEvent) {
+	m.persistAudit(ev)
 	m.mu.RLock()
 	for _, ch := range m.subs {
 		select {

@@ -123,3 +123,133 @@ func TestNotifyDarwinPrefersOsascriptAndFallsBackToTerminalNotifier(t *testing.T
 		t.Fatalf("unexpected terminal-notifier args: %s", lines[1])
 	}
 }
+
+func TestNotifyDarwinInteractiveDialog(t *testing.T) {
+	dir := t.TempDir()
+	choiceFile := filepath.Join(dir, "choice.txt")
+	mockOsascript := filepath.Join(dir, "mock-osascript")
+	script := fmt.Sprintf("#!/bin/sh\ncat %q\n", choiceFile)
+	if err := os.WriteFile(mockOsascript, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	enabled := true
+	n := New(config.NotificationsConfig{Enabled: &enabled, Mode: "dialog"}, nil)
+	n.goos = "darwin"
+	n.lookPath = func(name string) (string, error) {
+		if name == "osascript" {
+			return mockOsascript, nil
+		}
+		return "", errors.New("not found")
+	}
+
+	type call struct {
+		id  string
+		dec session.AskDecision
+		ttl time.Duration
+	}
+	var calls []call
+	n.SetAskResolver(func(askID string, decision session.AskDecision, ttl time.Duration) error {
+		calls = append(calls, call{id: askID, dec: decision, ttl: ttl})
+		return nil
+	})
+
+	ask := session.PendingAsk{
+		ID:        "ask_dlg",
+		Label:     "acme-1",
+		Provider:  "aws",
+		Profile:   "prod",
+		ExpiresAt: time.Now().UTC().Add(30 * time.Second),
+	}
+
+	cases := []struct {
+		choice   string
+		wantCall *call
+	}{
+		{"Allow 15m", &call{id: "ask_dlg", dec: session.AskAllow, ttl: 15 * time.Minute}},
+		{"Allow", &call{id: "ask_dlg", dec: session.AskAllow, ttl: 0}},
+		{"Deny", &call{id: "ask_dlg", dec: session.AskDeny, ttl: 0}},
+		{"timeout", nil},
+	}
+
+	for _, tc := range cases {
+		calls = nil
+		if err := os.WriteFile(choiceFile, []byte(tc.choice+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := n.NotifyAsk(context.Background(), ask); err != nil {
+			t.Fatalf("choice %q failed: %v", tc.choice, err)
+		}
+		if tc.wantCall == nil {
+			if len(calls) != 0 {
+				t.Fatalf("choice %q should not resolve ask, got %+v", tc.choice, calls)
+			}
+			continue
+		}
+		if len(calls) != 1 || calls[0] != *tc.wantCall {
+			t.Fatalf("choice %q: want %+v, got %+v", tc.choice, *tc.wantCall, calls)
+		}
+	}
+}
+
+func TestNotifyLoginExpiredAndRateLimit(t *testing.T) {
+	if !IsLoginExpiredError(errors.New("Error loading SSO Token: Token for https://eag.awsapps.com/start does not exist")) {
+		t.Fatal("expected SSO token error to be detected")
+	}
+	if !IsLoginExpiredError(errors.New("The SSO session associated with this profile has expired")) {
+		t.Fatal("expected SSO session expired error to be detected")
+	}
+	if IsLoginExpiredError(errors.New("access denied: default policy")) {
+		t.Fatal("unrelated error should not match login expired")
+	}
+
+	cfg, err := config.Parse([]byte(`
+aws:
+  backend: "aws-cli"
+  profiles:
+    omnetic:
+      aws_profile: "eag-omnetic-ro-sso"
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := LoginHint(cfg, "aws", "omnetic"); got != "aws sso login --profile eag-omnetic-ro-sso" {
+		t.Fatalf("unexpected LoginHint: %q", got)
+	}
+
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "login.log")
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+
+	enabled := true
+	n := New(config.NotificationsConfig{
+		Enabled: &enabled,
+		Command: fmt.Sprintf(`printf "%%s|%%s\n" "$GARM_EVENT" "$GARM_LOGIN_CMD" >> %q`, logFile),
+	}, nil)
+	n.now = func() time.Time { return now }
+
+	// First call notifies; immediate retry within cooldown is suppressed; after cooldown notifies again.
+	if err := n.NotifyLoginExpired(context.Background(), "acme-1", "aws", "omnetic", "aws sso login --profile eag-omnetic-ro-sso"); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(30 * time.Second)
+	if err := n.NotifyLoginExpired(context.Background(), "acme-1", "aws", "omnetic", "aws sso login --profile eag-omnetic-ro-sso"); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(2 * time.Minute)
+	if err := n.NotifyLoginExpired(context.Background(), "acme-1", "aws", "omnetic", "aws sso login --profile eag-omnetic-ro-sso"); err != nil {
+		t.Fatal(err)
+	}
+
+	raw, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected exactly 2 rate-limited notifications, got %d:\n%s", len(lines), string(raw))
+	}
+	if lines[0] != "login_expired|aws sso login --profile eag-omnetic-ro-sso" {
+		t.Fatalf("unexpected notification payload: %q", lines[0])
+	}
+}

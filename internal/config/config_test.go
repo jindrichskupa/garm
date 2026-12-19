@@ -113,6 +113,10 @@ func TestValidateErrors(t *testing.T) {
 			name: "invalid deny glob",
 			yaml: "aws:\n  deny_credentials: ['[']\n",
 		},
+		{
+			name: "invalid notifications mode",
+			yaml: "notifications:\n  mode: \"popup\"\n",
+		},
 	}
 
 	for _, tc := range cases {

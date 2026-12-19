@@ -72,6 +72,7 @@ type Config struct {
 	AgentHTTP     string              `yaml:"agent_http"`
 	AdminSocket   string              `yaml:"admin_socket"`
 	StateFile     string              `yaml:"state_file"`
+	AuditFile     string              `yaml:"audit_file"`
 	DefaultPolicy Policy              `yaml:"default_policy"`
 	AskTimeout    Duration            `yaml:"ask_timeout"`
 	Notifications NotificationsConfig `yaml:"notifications"`
@@ -79,11 +80,20 @@ type Config struct {
 	Rules         []PathRule          `yaml:"rules"`
 }
 
-// NotificationsConfig controls desktop / custom notifications when a JIT ask request arrives.
+// NotificationsConfig controls desktop / custom notifications when a JIT ask or login expiry occurs.
 type NotificationsConfig struct {
 	Enabled *bool  `yaml:"enabled,omitempty"`
+	Mode    string `yaml:"mode,omitempty"` // "banner" (default) | "dialog" (interactive macOS dialog)
 	Sound   string `yaml:"sound,omitempty"`
 	Command string `yaml:"command,omitempty"`
+}
+
+// EffectiveMode returns the notification mode ("banner" or "dialog").
+func (n NotificationsConfig) EffectiveMode() string {
+	if n.Mode == "" {
+		return "banner"
+	}
+	return n.Mode
 }
 
 // IsEnabled reports whether notifications are enabled (defaults to true when omitted).
@@ -152,10 +162,12 @@ func DefaultConfig() *Config {
 		AgentHTTP:     "127.0.0.1:17492",
 		AdminSocket:   ExpandPath("~/.local/state/garm/admin.sock"),
 		StateFile:     ExpandPath("~/.local/state/garm/state.json"),
+		AuditFile:     ExpandPath("~/.local/state/garm/audit.jsonl"),
 		DefaultPolicy: PolicyDeny,
 		AskTimeout:    Duration{Duration: 45 * time.Second},
 		Notifications: NotificationsConfig{
 			Enabled: &enabled,
+			Mode:    "banner",
 			Sound:   "Glass",
 		},
 		AWS: AWSConfig{
@@ -213,6 +225,9 @@ func Parse(data []byte) (*Config, error) {
 	if _, ok := rawMap["state_file"]; !ok {
 		cfg.StateFile = "~/.local/state/garm/state.json"
 	}
+	if _, ok := rawMap["audit_file"]; !ok {
+		cfg.AuditFile = "~/.local/state/garm/audit.jsonl"
+	}
 	// Preserve explicitly empty notifications.sound (for silent notifications).
 	if rawNotif, ok := rawMap["notifications"].(map[string]any); ok {
 		if _, hasSound := rawNotif["sound"]; !hasSound {
@@ -245,6 +260,12 @@ func (c *Config) applyDefaultsAndExpand() {
 	c.AdminSocket = ExpandPath(c.AdminSocket)
 	if c.StateFile != "" {
 		c.StateFile = ExpandPath(c.StateFile)
+	}
+	if c.AuditFile != "" {
+		c.AuditFile = ExpandPath(c.AuditFile)
+	}
+	if c.Notifications.Mode == "" {
+		c.Notifications.Mode = "banner"
 	}
 
 	if c.AWS.Backend == "" {
@@ -301,6 +322,9 @@ func (c *Config) Validate() error {
 	}
 	if c.AWS.Backend != "credsd" && c.AWS.Backend != "aws-cli" {
 		return fmt.Errorf("invalid aws.backend %q (must be credsd or aws-cli)", c.AWS.Backend)
+	}
+	if m := c.Notifications.EffectiveMode(); m != "banner" && m != "dialog" {
+		return fmt.Errorf("invalid notifications.mode %q (must be banner or dialog)", m)
 	}
 	for _, pat := range c.AWS.DenyCredentials {
 		if _, err := path.Match(pat, "test"); err != nil {

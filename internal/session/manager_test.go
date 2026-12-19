@@ -278,3 +278,53 @@ func TestStatePersistenceAcrossRestart(t *testing.T) {
 		t.Fatalf("expected dead PID token to be unauthorized after restore, got %v", err)
 	}
 }
+
+func TestAuditLogPersistenceAcrossRestart(t *testing.T) {
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
+
+	mgr1 := testManager(t, &now)
+	if n, err := mgr1.SetAuditFile(auditPath); err != nil || n != 0 {
+		t.Fatalf("initial SetAuditFile: n=%d err=%v", n, err)
+	}
+
+	s, err := mgr1.Create(CreateRequest{Label: "audit-agent", Allow: []string{"scroll"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr1.RecordAudit(AuditEvent{
+		Event:     "cred_issued",
+		SessionID: s.Session.ID,
+		Label:     s.Session.Label,
+		Provider:  "aws",
+		Profile:   "scroll",
+		Decision:  "allow",
+	})
+
+	info, err := os.Stat(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 audit file, got %o", info.Mode().Perm())
+	}
+
+	// Simulate daemon restart: new manager restores audit history and continues sequence IDs.
+	mgr2 := testManager(t, &now)
+	restored, err := mgr2.SetAuditFile(auditPath)
+	if err != nil {
+		t.Fatalf("restore SetAuditFile failed: %v", err)
+	}
+	if restored != 2 {
+		t.Fatalf("expected 2 restored audit events, got %d", restored)
+	}
+
+	nextEv := mgr2.RecordAudit(AuditEvent{Event: "session_paused", Label: "audit-agent"})
+	if nextEv.ID != 3 {
+		t.Fatalf("expected monotonic audit ID 3 after restart, got %d", nextEv.ID)
+	}
+	recent := mgr2.RecentAudit(10)
+	if len(recent) != 3 || recent[0].Event != "session_created" || recent[1].Event != "cred_issued" || recent[2].Event != "session_paused" {
+		t.Fatalf("unexpected restored audit log: %+v", recent)
+	}
+}

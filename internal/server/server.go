@@ -28,6 +28,7 @@ type Server struct {
 
 	mu             sync.RWMutex
 	reloadFn       func() (*config.Config, error)
+	credErrHook    func(sess *session.Session, prov, prof string, err error)
 	cancelBase     context.CancelFunc
 	shutdownCh     chan struct{}
 	boundAgentHTTP string
@@ -52,6 +53,13 @@ func (s *Server) SetReloadFunc(fn func() (*config.Config, error)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.reloadFn = fn
+}
+
+// SetCredErrorHook registers a callback invoked when an upstream credential fetch fails.
+func (s *Server) SetCredErrorHook(fn func(sess *session.Session, prov, prof string, err error)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.credErrHook = fn
 }
 
 // UpdateConfig hot-swaps the active Config snapshot read by status and session creation endpoints.
@@ -325,6 +333,12 @@ func (s *Server) handleAgentCredential(w http.ResponseWriter, r *http.Request) {
 				Decision:  "error",
 				Error:     err.Error(),
 			})
+			s.mu.RLock()
+			hook := s.credErrHook
+			s.mu.RUnlock()
+			if hook != nil {
+				hook(sess, provName, profile, err)
+			}
 			writeError(w, http.StatusBadGateway, err.Error())
 		}
 		return
