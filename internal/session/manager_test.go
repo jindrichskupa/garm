@@ -1,0 +1,187 @@
+package session
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/jindrichskupa/garm/internal/config"
+	"github.com/jindrichskupa/garm/internal/provider"
+	awsprov "github.com/jindrichskupa/garm/internal/provider/aws"
+)
+
+func testManager(t *testing.T, clock *time.Time) *Manager {
+	t.Helper()
+	cfg, err := config.Parse([]byte(`
+default_policy: "deny"
+ask_timeout: "200ms"
+aws:
+  profiles:
+    scroll:
+      credential: "scroll-agent"
+      max_ttl: "1h"
+    prod:
+      credential: "prod-ro"
+      policy: "ask"
+      max_ttl: "30m"
+rules:
+  - match: "/work/infra/*"
+    aws:
+      default_profile: "scroll"
+      allow: ["scroll", "prod"]
+`))
+	if err != nil {
+		t.Fatalf("parse config: %v", err)
+	}
+	reg := provider.NewRegistry(awsprov.New(cfg.AWS))
+	mgr := NewManager(cfg, reg)
+	mgr.SetClock(func() time.Time { return *clock })
+	return mgr
+}
+
+func TestTokenIsolationAndTTLExpiry(t *testing.T) {
+	now := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+	mgr := testManager(t, &now)
+
+	s1, err := mgr.Create(CreateRequest{Label: "agent-1", Allow: []string{"scroll"}, TTL: 5 * time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, err := mgr.Create(CreateRequest{Label: "agent-2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Tokens authenticate only their own session.
+	got1, err := mgr.Authenticate(s1.Token)
+	if err != nil || got1.ID != s1.Session.ID {
+		t.Fatalf("expected s1, got %v (%v)", got1, err)
+	}
+	got2, err := mgr.Authenticate(s2.Token)
+	if err != nil || got2.ID != s2.Session.ID {
+		t.Fatalf("expected s2, got %v (%v)", got2, err)
+	}
+	if _, err := mgr.Authenticate("garm_invalid"); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized, got %v", err)
+	}
+
+	// s1 can access scroll; s2 is denied by default.
+	pol1, _, err := mgr.Authorize(s1.Session.ID, "aws", "scroll")
+	if err != nil || pol1 != config.PolicyAllow {
+		t.Fatalf("expected s1 allow, got %s (%v)", pol1, err)
+	}
+	pol2, _, err := mgr.Authorize(s2.Session.ID, "aws", "scroll")
+	if err != nil || pol2 != config.PolicyDeny {
+		t.Fatalf("expected s2 deny, got %s (%v)", pol2, err)
+	}
+
+	// TTL of 5h was capped by profile max_ttl (1h).
+	now = now.Add(61 * time.Minute)
+	pol1Expired, reason, err := mgr.Authorize(s1.Session.ID, "aws", "scroll")
+	if err != nil || pol1Expired != config.PolicyDeny || reason != "grant expired" {
+		t.Fatalf("expected expired grant deny, got %s (%s, %v)", pol1Expired, reason, err)
+	}
+}
+
+func TestPathRuleRespectsProfileAskPolicy(t *testing.T) {
+	now := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+	mgr := testManager(t, &now)
+
+	res, err := mgr.Create(CreateRequest{Label: "infra", WorkDir: "/work/infra/app"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Session.DefaultProfile["aws"] != "scroll" {
+		t.Fatalf("expected default profile scroll, got %q", res.Session.DefaultProfile["aws"])
+	}
+	polScroll, _, _ := mgr.Authorize(res.Session.ID, "aws", "scroll")
+	if polScroll != config.PolicyAllow {
+		t.Fatalf("expected scroll allow, got %s", polScroll)
+	}
+	// prod has profile-level policy: ask, so path rule allow should still stay ask!
+	polProd, _, _ := mgr.Authorize(res.Session.ID, "aws", "prod")
+	if polProd != config.PolicyAsk {
+		t.Fatalf("expected prod ask, got %s", polProd)
+	}
+}
+
+func TestPauseKillSwitchAndPIDReaper(t *testing.T) {
+	now := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+	mgr := testManager(t, &now)
+
+	alive := map[int]bool{1001: true, 1002: false}
+	mgr.SetPIDChecker(func(pid int) bool { return alive[pid] })
+
+	s1, _ := mgr.Create(CreateRequest{Label: "live", PID: 1001, Allow: []string{"scroll"}})
+	s2, _ := mgr.Create(CreateRequest{Label: "dead", PID: 1002, Allow: []string{"scroll"}})
+
+	// Pause s1.
+	paused := true
+	if _, err := mgr.SetPaused(s1.Session.ID, &paused); err != nil {
+		t.Fatal(err)
+	}
+	pol, reason, _ := mgr.Authorize(s1.Session.ID, "aws", "scroll")
+	if pol != config.PolicyDeny || reason != "session paused" {
+		t.Fatalf("expected paused deny, got %s (%s)", pol, reason)
+	}
+
+	// Reap dead PIDs.
+	reaped := mgr.ReapDeadPIDs()
+	if reaped != 1 {
+		t.Fatalf("expected 1 reaped session, got %d", reaped)
+	}
+	if _, err := mgr.Authenticate(s2.Token); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("dead session token should be revoked, got %v", err)
+	}
+	if _, err := mgr.Authenticate(s1.Token); err != nil {
+		t.Fatalf("live session token should still work, got %v", err)
+	}
+}
+
+func TestAskQueueApproveAndTimeout(t *testing.T) {
+	now := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+	mgr := testManager(t, &now)
+
+	s, _ := mgr.Create(CreateRequest{Label: "ask-agent"})
+
+	// 1. Timeout case.
+	allowed, _, err := mgr.WaitForApproval(context.Background(), s.Session.ID, "aws", "prod")
+	if allowed || !errors.Is(err, ErrAskTimedOut) {
+		t.Fatalf("expected timeout, got allowed=%v err=%v", allowed, err)
+	}
+
+	// 2. Approve with TTL case.
+	done := make(chan bool, 1)
+	go func() {
+		ok, _, _ := mgr.WaitForApproval(context.Background(), s.Session.ID, "aws", "prod")
+		done <- ok
+	}()
+
+	var ask PendingAsk
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		asks := mgr.ListAsks()
+		if len(asks) == 1 {
+			ask = asks[0]
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if ask.ID == "" {
+		t.Fatal("pending ask did not appear")
+	}
+
+	if _, err := mgr.ResolveAsk(ask.ID, AskAllow, 15*time.Minute); err != nil {
+		t.Fatalf("ResolveAsk failed: %v", err)
+	}
+	if !<-done {
+		t.Fatal("expected WaitForApproval to return allowed=true")
+	}
+
+	// Grant should now allow subsequent requests without asking again.
+	pol, _, _ := mgr.Authorize(s.Session.ID, "aws", "prod")
+	if pol != config.PolicyAllow {
+		t.Fatalf("expected prod to now be allowed, got %s", pol)
+	}
+}

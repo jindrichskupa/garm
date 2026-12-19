@@ -1,0 +1,10 @@
+# Binaries
+/garm
+/dist/
+
+# Coverage / test artifacts
+*.out
+*.test
+
+# macOS
+.DS_Store

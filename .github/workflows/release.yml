@@ -1,0 +1,142 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to publish, e.g. v0.1.0'
+        required: true
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test -race -v ./...
+
+  release:
+    # Never publish a tag whose tests do not pass.
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Check existing release
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists; skipping GoReleaser."
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run GoReleaser
+        if: steps.check.outputs.exists == 'false'
+        uses: goreleaser/goreleaser-action@v6
+        with:
+          version: "~> v2"
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  tap:
+    # Updates Formula/garm.rb in jindrichskupa/homebrew-tap (branch: master)
+    # with the exact prebuilt archive checksums from GoReleaser's checksums.txt.
+    # Skipped silently when HOMEBREW_TAP_TOKEN is absent.
+    needs: release
+    runs-on: ubuntu-latest
+    env:
+      TAP_REPO: homebrew-tap
+      TAP_BRANCH: master
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Check for the tap token
+        id: gate
+        env:
+          TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -n "$TOKEN" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "HOMEBREW_TAP_TOKEN is not set; skipping the tap update."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Read release checksums
+        if: steps.gate.outputs.enabled == 'true'
+        id: sha
+        run: |
+          set -e
+          ver="${TAG#v}"
+          curl -sSfL "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/checksums.txt" -o checksums.txt
+          echo "version=${ver}" >> "$GITHUB_OUTPUT"
+          echo "darwin_arm64=$(grep "garm_${ver}_darwin_arm64.tar.gz" checksums.txt | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+          echo "darwin_amd64=$(grep "garm_${ver}_darwin_amd64.tar.gz" checksums.txt | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+          echo "linux_arm64=$(grep "garm_${ver}_linux_arm64.tar.gz" checksums.txt | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+          echo "linux_amd64=$(grep "garm_${ver}_linux_amd64.tar.gz" checksums.txt | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+
+      - name: Update Formula/garm.rb in the tap
+        if: steps.gate.outputs.enabled == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          VERSION: ${{ steps.sha.outputs.version }}
+          SHA_DARWIN_ARM64: ${{ steps.sha.outputs.darwin_arm64 }}
+          SHA_DARWIN_AMD64: ${{ steps.sha.outputs.darwin_amd64 }}
+          SHA_LINUX_ARM64: ${{ steps.sha.outputs.linux_arm64 }}
+          SHA_LINUX_AMD64: ${{ steps.sha.outputs.linux_amd64 }}
+        run: |
+          set -e
+          git clone --branch "$TAP_BRANCH" --depth 1 \
+            "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY_OWNER}/${TAP_REPO}.git" tap
+
+          mkdir -p tap/Formula
+          cp packaging/homebrew/garm.rb tap/Formula/garm.rb
+          cd tap
+          sed -i -E "s|^  version \".*\"|  version \"${VERSION}\"|" Formula/garm.rb
+          sed -i -E "s|SHA256_DARWIN_ARM64|${SHA_DARWIN_ARM64}|g" Formula/garm.rb
+          sed -i -E "s|SHA256_DARWIN_AMD64|${SHA_DARWIN_AMD64}|g" Formula/garm.rb
+          sed -i -E "s|SHA256_LINUX_ARM64|${SHA_LINUX_ARM64}|g" Formula/garm.rb
+          sed -i -E "s|SHA256_LINUX_AMD64|${SHA_LINUX_AMD64}|g" Formula/garm.rb
+
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add Formula/garm.rb
+
+          if git diff --cached --quiet -- Formula/garm.rb; then
+            echo "Formula already up to date; nothing to push."
+            exit 0
+          fi
+          git commit -m "garm ${TAG}"
+          git push origin "$TAP_BRANCH"

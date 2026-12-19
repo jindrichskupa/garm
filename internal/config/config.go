@@ -1,0 +1,502 @@
+package config
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+// Policy defines the authorization mode for a profile or default fallback.
+type Policy string
+
+const (
+	PolicyDeny  Policy = "deny"
+	PolicyAsk   Policy = "ask"
+	PolicyAllow Policy = "allow"
+)
+
+// Valid reports whether p is a recognized policy value.
+func (p Policy) Valid() bool {
+	switch p {
+	case PolicyDeny, PolicyAsk, PolicyAllow:
+		return true
+	default:
+		return false
+	}
+}
+
+// Duration wraps time.Duration with YAML string marshaling/unmarshaling.
+type Duration struct {
+	time.Duration
+}
+
+// UnmarshalYAML parses a Go duration string such as "45s", "30m", or "2h".
+func (d *Duration) UnmarshalYAML(value *yaml.Node) error {
+	var raw string
+	if err := value.Decode(&raw); err != nil {
+		return err
+	}
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		d.Duration = 0
+		return nil
+	}
+	parsed, err := time.ParseDuration(raw)
+	if err != nil {
+		return fmt.Errorf("invalid duration %q: %w", raw, err)
+	}
+	if parsed < 0 {
+		return fmt.Errorf("duration %q must not be negative", raw)
+	}
+	d.Duration = parsed
+	return nil
+}
+
+// MarshalYAML encodes a duration as a Go duration string.
+func (d Duration) MarshalYAML() (any, error) {
+	if d.Duration == 0 {
+		return "", nil
+	}
+	return d.Duration.String(), nil
+}
+
+// Config is the root configuration for garm.
+type Config struct {
+	AgentSocket   string     `yaml:"agent_socket"`
+	AgentHTTP     string     `yaml:"agent_http"`
+	AdminSocket   string     `yaml:"admin_socket"`
+	DefaultPolicy Policy     `yaml:"default_policy"`
+	AskTimeout    Duration   `yaml:"ask_timeout"`
+	AWS           AWSConfig  `yaml:"aws"`
+	Rules         []PathRule `yaml:"rules"`
+}
+
+// AWSConfig configures the AWS credential provider.
+type AWSConfig struct {
+	Backend                    string                `yaml:"backend,omitempty"`
+	CredsBin                   string                `yaml:"creds_bin,omitempty"`
+	CredsSocket                string                `yaml:"creds_socket,omitempty"`
+	AWSBin                     string                `yaml:"aws_bin,omitempty"`
+	AWSConfigFile              string                `yaml:"aws_config_file,omitempty"`
+	AWSSharedCredentialsFile   string                `yaml:"aws_shared_credentials_file,omitempty"`
+	AWSSSOCacheDir             string                `yaml:"aws_sso_cache_dir,omitempty"`
+	DenyCredentials            []string              `yaml:"deny_credentials,omitempty"`
+	Profiles                   map[string]AWSProfile `yaml:"profiles,omitempty"`
+}
+
+// AWSProfile maps a virtual agent-facing profile name to credsd / aws-cli parameters.
+type AWSProfile struct {
+	Credential        string   `yaml:"credential,omitempty"`
+	AWSProfile        string   `yaml:"aws_profile,omitempty"`
+	Account           string   `yaml:"account,omitempty"`
+	Role              string   `yaml:"role,omitempty"`
+	RoleARN           string   `yaml:"role_arn,omitempty"`
+	Region            string   `yaml:"region,omitempty"`
+	Policy            Policy   `yaml:"policy,omitempty"`
+	MaxTTL            Duration `yaml:"max_ttl,omitempty"`
+	SessionPolicy     string   `yaml:"session_policy,omitempty"`
+	SessionPolicyFile string   `yaml:"session_policy_file,omitempty"`
+	Backend           string   `yaml:"backend,omitempty"`
+}
+
+// PathRule applies automatic defaults/grants based on the agent's working directory.
+type PathRule struct {
+	Match string      `yaml:"match"`
+	AWS   AWSPathRule `yaml:"aws"`
+}
+
+// AWSPathRule specifies AWS profile rules for a matched working directory.
+type AWSPathRule struct {
+	DefaultProfile string   `yaml:"default_profile,omitempty"`
+	Allow          []string `yaml:"allow,omitempty"`
+	Ask            []string `yaml:"ask,omitempty"`
+	Deny           []string `yaml:"deny,omitempty"`
+}
+
+// DefaultPath returns the default configuration file path (~/.config/garm/config.yaml).
+func DefaultPath() string {
+	if env := os.Getenv("GARM_CONFIG"); env != "" {
+		return ExpandPath(env)
+	}
+	return ExpandPath("~/.config/garm/config.yaml")
+}
+
+// DefaultConfig returns a Config populated with safe defaults.
+func DefaultConfig() *Config {
+	return &Config{
+		AgentSocket:   ExpandPath("~/.local/state/garm/agent.sock"),
+		AgentHTTP:     "127.0.0.1:17492",
+		AdminSocket:   ExpandPath("~/.local/state/garm/admin.sock"),
+		DefaultPolicy: PolicyDeny,
+		AskTimeout:    Duration{Duration: 45 * time.Second},
+		AWS: AWSConfig{
+			Backend:  "credsd",
+			CredsBin: "creds",
+			AWSBin:   "aws",
+			Profiles: map[string]AWSProfile{},
+		},
+	}
+}
+
+// Load reads and parses a YAML configuration file from p.
+func Load(p string) (*Config, error) {
+	if p == "" {
+		p = DefaultPath()
+	}
+	p = ExpandPath(p)
+
+	data, err := os.ReadFile(p)
+	if err != nil {
+		return nil, fmt.Errorf("read config %s: %w", p, err)
+	}
+	return Parse(data)
+}
+
+// LoadOrDefault loads the configuration file if it exists, otherwise returns DefaultConfig.
+func LoadOrDefault(p string) (*Config, error) {
+	if p == "" {
+		p = DefaultPath()
+	}
+	p = ExpandPath(p)
+	if _, err := os.Stat(p); errors.Is(err, os.ErrNotExist) {
+		return DefaultConfig(), nil
+	}
+	return Load(p)
+}
+
+// Parse decodes YAML bytes into a validated Config with defaults applied.
+func Parse(data []byte) (*Config, error) {
+	cfg := DefaultConfig()
+
+	// Detect explicitly empty agent_http so users can disable TCP with agent_http: "".
+	var rawMap map[string]any
+	if err := yaml.Unmarshal(data, &rawMap); err != nil {
+		return nil, fmt.Errorf("parse config yaml: %w", err)
+	}
+
+	if err := yaml.Unmarshal(data, cfg); err != nil {
+		return nil, fmt.Errorf("decode config yaml: %w", err)
+	}
+
+	if _, ok := rawMap["agent_http"]; !ok {
+		cfg.AgentHTTP = "127.0.0.1:17492"
+	}
+
+	cfg.applyDefaultsAndExpand()
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+func (c *Config) applyDefaultsAndExpand() {
+	if c.AgentSocket == "" {
+		c.AgentSocket = "~/.local/state/garm/agent.sock"
+	}
+	if c.AdminSocket == "" {
+		c.AdminSocket = "~/.local/state/garm/admin.sock"
+	}
+	if c.DefaultPolicy == "" {
+		c.DefaultPolicy = PolicyDeny
+	}
+	if c.AskTimeout.Duration == 0 {
+		c.AskTimeout.Duration = 45 * time.Second
+	}
+
+	c.AgentSocket = ExpandPath(c.AgentSocket)
+	c.AdminSocket = ExpandPath(c.AdminSocket)
+
+	if c.AWS.Backend == "" {
+		c.AWS.Backend = "credsd"
+	}
+	if c.AWS.CredsBin == "" {
+		c.AWS.CredsBin = "creds"
+	}
+	if c.AWS.AWSBin == "" {
+		c.AWS.AWSBin = "aws"
+	}
+	if c.AWS.CredsSocket != "" {
+		c.AWS.CredsSocket = ExpandPath(c.AWS.CredsSocket)
+	}
+	if c.AWS.AWSConfigFile != "" {
+		c.AWS.AWSConfigFile = ExpandPath(c.AWS.AWSConfigFile)
+	}
+	if c.AWS.AWSSharedCredentialsFile != "" {
+		c.AWS.AWSSharedCredentialsFile = ExpandPath(c.AWS.AWSSharedCredentialsFile)
+	}
+	if c.AWS.AWSSSOCacheDir != "" {
+		c.AWS.AWSSSOCacheDir = ExpandPath(c.AWS.AWSSSOCacheDir)
+	}
+	if c.AWS.Profiles == nil {
+		c.AWS.Profiles = map[string]AWSProfile{}
+	}
+	for name, prof := range c.AWS.Profiles {
+		if prof.Credential == "" && prof.AWSProfile != "" {
+			prof.Credential = prof.AWSProfile
+		}
+		if prof.SessionPolicyFile != "" {
+			prof.SessionPolicyFile = ExpandPath(prof.SessionPolicyFile)
+		}
+		if prof.Backend == "" {
+			prof.Backend = c.AWS.Backend
+		}
+		c.AWS.Profiles[name] = prof
+	}
+	for i := range c.Rules {
+		c.Rules[i].Match = ExpandPath(c.Rules[i].Match)
+	}
+}
+
+// Validate checks structural validity of the configuration.
+func (c *Config) Validate() error {
+	if !c.DefaultPolicy.Valid() {
+		return fmt.Errorf("invalid default_policy %q (must be deny, ask, or allow)", c.DefaultPolicy)
+	}
+	if c.AdminSocket == "" {
+		return errors.New("admin_socket must not be empty")
+	}
+	if c.AgentSocket == "" && c.AgentHTTP == "" {
+		return errors.New("at least one of agent_socket or agent_http must be configured")
+	}
+	if c.AWS.Backend != "credsd" && c.AWS.Backend != "aws-cli" {
+		return fmt.Errorf("invalid aws.backend %q (must be credsd or aws-cli)", c.AWS.Backend)
+	}
+	for _, pat := range c.AWS.DenyCredentials {
+		if _, err := path.Match(pat, "test"); err != nil {
+			return fmt.Errorf("invalid aws.deny_credentials pattern %q: %w", pat, err)
+		}
+	}
+	for name, prof := range c.AWS.Profiles {
+		if strings.TrimSpace(name) == "" {
+			return errors.New("aws profile name must not be empty")
+		}
+		if strings.TrimSpace(prof.Credential) == "" {
+			return fmt.Errorf("aws.profiles.%s: credential (or aws_profile) must not be empty", name)
+		}
+		if (prof.Account != "") != (prof.Role != "") {
+			return fmt.Errorf("aws.profiles.%s: account and role must either both be set or both be empty", name)
+		}
+		if prof.Policy != "" && !prof.Policy.Valid() {
+			return fmt.Errorf("aws.profiles.%s: invalid policy %q", name, prof.Policy)
+		}
+		if prof.Backend != "" && prof.Backend != "credsd" && prof.Backend != "aws-cli" {
+			return fmt.Errorf("aws.profiles.%s: invalid backend %q", name, prof.Backend)
+		}
+		if prof.SessionPolicy != "" && prof.SessionPolicyFile != "" {
+			return fmt.Errorf("aws.profiles.%s: set either session_policy or session_policy_file, not both", name)
+		}
+	}
+	return nil
+}
+
+// Warnings returns non-fatal configuration advisories (such as profiles referencing denied credentials).
+func (c *Config) Warnings() []string {
+	var warnings []string
+	for name, prof := range c.AWS.Profiles {
+		if matched, pat := c.AWS.MatchDeniedCredential(prof.Credential); matched {
+			warnings = append(warnings, fmt.Sprintf(
+				"aws.profiles.%s references credential %q which is blocked by aws.deny_credentials pattern %q",
+				name, prof.Credential, pat,
+			))
+		}
+	}
+	return warnings
+}
+
+// IsCredentialDenied reports whether credName matches any pattern in deny_credentials.
+func (a AWSConfig) IsCredentialDenied(credName string) bool {
+	matched, _ := a.MatchDeniedCredential(credName)
+	return matched
+}
+
+// MatchDeniedCredential returns true and the matching pattern if credName is denied.
+func (a AWSConfig) MatchDeniedCredential(credName string) (bool, string) {
+	for _, pat := range a.DenyCredentials {
+		ok, err := path.Match(pat, credName)
+		if err == nil && ok {
+			return true, pat
+		}
+	}
+	return false, ""
+}
+
+// EffectiveBackend returns the backend configured for a profile, falling back to AWSConfig.Backend.
+func (a AWSConfig) EffectiveBackend(prof AWSProfile) string {
+	if prof.Backend != "" {
+		return prof.Backend
+	}
+	if a.Backend != "" {
+		return a.Backend
+	}
+	return "credsd"
+}
+
+// MatchRules merges all path rules matching workDir in order.
+func (c *Config) MatchRules(workDir string) AWSPathRule {
+	var merged AWSPathRule
+	if workDir == "" {
+		return merged
+	}
+	cleanDir := filepath.Clean(ExpandPath(workDir))
+	for _, rule := range c.Rules {
+		if matchWorkDir(rule.Match, cleanDir) {
+			if rule.AWS.DefaultProfile != "" {
+				merged.DefaultProfile = rule.AWS.DefaultProfile
+			}
+			merged.Allow = appendUnique(merged.Allow, rule.AWS.Allow...)
+			merged.Ask = appendUnique(merged.Ask, rule.AWS.Ask...)
+			merged.Deny = appendUnique(merged.Deny, rule.AWS.Deny...)
+		}
+	}
+	return merged
+}
+
+func matchWorkDir(pattern, dir string) bool {
+	if pattern == "" {
+		return false
+	}
+	pat := filepath.Clean(ExpandPath(pattern))
+
+	// Support trailing /** (matches prefix directory and any descendant).
+	if strings.HasSuffix(pat, string(filepath.Separator)+"**") {
+		base := strings.TrimSuffix(pat, string(filepath.Separator)+"**")
+		if dir == base || strings.HasPrefix(dir, base+string(filepath.Separator)) {
+			return true
+		}
+	}
+
+	// Support trailing /* (matches immediate child or deeper subdirectory when used as a repo root rule).
+	if strings.HasSuffix(pat, string(filepath.Separator)+"*") {
+		base := strings.TrimSuffix(pat, string(filepath.Separator)+"*")
+		if strings.HasPrefix(dir, base+string(filepath.Separator)) {
+			return true
+		}
+	}
+
+	if ok, err := filepath.Match(pat, dir); err == nil && ok {
+		return true
+	}
+	return pat == dir
+}
+
+func appendUnique(dst []string, items ...string) []string {
+	seen := make(map[string]struct{}, len(dst))
+	for _, s := range dst {
+		seen[s] = struct{}{}
+	}
+	for _, item := range items {
+		if _, ok := seen[item]; !ok {
+			seen[item] = struct{}{}
+			dst = append(dst, item)
+		}
+	}
+	return dst
+}
+
+// ExpandPath expands a leading "~/" to the current user's home directory.
+func ExpandPath(p string) string {
+	if p == "" {
+		return ""
+	}
+	if p == "~" {
+		if home, err := os.UserHomeDir(); err == nil {
+			return home
+		}
+		return p
+	}
+	if strings.HasPrefix(p, "~/") {
+		if home, err := os.UserHomeDir(); err == nil {
+			return filepath.Join(home, p[2:])
+		}
+	}
+	return p
+}
+
+// SampleYAML returns a starter configuration file suitable for `garm init`.
+func SampleYAML() string {
+	return `agent_socket: "~/.local/state/garm/agent.sock"
+agent_http: "127.0.0.1:17492" # set to "" to disable TCP listener
+admin_socket: "~/.local/state/garm/admin.sock"
+
+default_policy: "deny" # deny | ask | allow
+ask_timeout: "45s"
+
+aws:
+  backend: "credsd" # "credsd" or "aws-cli" (uses classic ~/.aws/config & ~/.aws/credentials)
+
+  # Global hard guard — garm will never fetch credentials matching these patterns.
+  deny_credentials:
+    - "*-admin"
+    - "*-write"
+
+  # Virtual profiles exposed to agents via generated AWS_CONFIG_FILE.
+  profiles:
+    dev:
+      credential: "dev-agent"
+      region: "eu-west-1"
+      max_ttl: "2h"
+    prod:
+      credential: "prod-ro"
+      region: "eu-west-1"
+      policy: "ask" # always require JIT approval
+      max_ttl: "30m"
+
+# Optional working-directory rules applied automatically by ` + "`garm run`" + `.
+rules:
+  - match: "~/Src/*"
+    aws:
+      default_profile: "dev"
+      allow: ["dev"]
+      ask: ["prod"]
+`
+}
+
+// SampleAWSCLIYAML returns a starter configuration using classic ~/.aws profiles via AWS CLI.
+func SampleAWSCLIYAML() string {
+	return `agent_socket: "~/.local/state/garm/agent.sock"
+agent_http: "127.0.0.1:17492" # set to "" to disable TCP listener
+admin_socket: "~/.local/state/garm/admin.sock"
+
+default_policy: "deny" # deny | ask | allow
+ask_timeout: "45s"
+
+aws:
+  # Uses classic ~/.aws/config and ~/.aws/credentials on the host (static keys, SSO, assume-role).
+  # Agents inside ` + "`garm run`" + ` never see ~/.aws and only talk to garm via agent.sock.
+  backend: "aws-cli"
+
+  # Global hard guard — garm will never export ~/.aws profiles matching these patterns.
+  deny_credentials:
+    - "*-admin"
+    - "*-write"
+
+  # Virtual profiles exposed to agents -> mapped to your ~/.aws profile names.
+  profiles:
+    dev:
+      aws_profile: "dev"
+      region: "eu-west-1"
+      max_ttl: "2h"
+    prod:
+      aws_profile: "prod-ro"
+      # Optional: assume a narrower IAM role with an inline/file session policy
+      # role_arn: "arn:aws:iam::111122223333:role/AgentReadOnly"
+      # session_policy_file: "~/.config/garm/policies/deny-secrets.json"
+      region: "eu-west-1"
+      policy: "ask" # always require JIT approval
+      max_ttl: "30m"
+
+# Optional working-directory rules applied automatically by ` + "`garm run`" + `.
+rules:
+  - match: "~/Src/*"
+    aws:
+      default_profile: "dev"
+      allow: ["dev"]
+      ask: ["prod"]
+`
+}
