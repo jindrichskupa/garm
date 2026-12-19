@@ -42,7 +42,7 @@ func New(cfg *config.Config, mgr *session.Manager, registry *provider.Registry) 
 		cfg:        cfg,
 		mgr:        mgr,
 		registry:   registry,
-		startedAt:  time.Now(),
+		startedAt:  time.Now().UTC().Round(0),
 		shutdownCh: make(chan struct{}),
 	}
 }
@@ -405,7 +405,7 @@ func (s *Server) handleAdminStatus(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusOK, StatusResponse{
 		StartedAt:       s.startedAt,
-		UptimeSeconds:   int64(time.Since(s.startedAt).Seconds()),
+		UptimeSeconds:   int64(time.Now().UTC().Round(0).Sub(s.startedAt).Seconds()),
 		AgentSocket:     cfg.AgentSocket,
 		AgentHTTP:       httpAddr,
 		AdminSocket:     cfg.AdminSocket,

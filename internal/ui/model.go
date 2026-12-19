@@ -115,7 +115,7 @@ func NewModel(backend Backend) *Model {
 	return &Model{
 		backend: backend,
 		styles:  defaultStyles(),
-		now:     time.Now,
+		now:     func() time.Time { return time.Now().UTC().Round(0) },
 		width:   100,
 		height:  32,
 		focus:   focusSessions,
@@ -412,6 +412,9 @@ func (m *Model) effectiveProfilePolicy(sess *session.Session, prof provider.Prof
 	key := session.TargetKey(prof.Provider, prof.Name)
 	if g, ok := sess.Grants[key]; ok {
 		if g.ExpiredAt(now) {
+			if prof.Policy == config.PolicyAsk {
+				return config.PolicyAsk, g
+			}
 			return config.PolicyDeny, g
 		}
 		return g.Policy, g

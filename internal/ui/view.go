@@ -259,7 +259,11 @@ func (m *Model) renderProfilesPane(width, height int) string {
 					}
 				case config.PolicyAsk:
 					box = m.styles.ask.Render("[?]")
-					detail = m.styles.ask.Render("ask (JIT)")
+					if grant != nil && grant.ExpiredAt(now) {
+						detail = m.styles.ask.Render("ask (expired)")
+					} else {
+						detail = m.styles.ask.Render("ask (JIT)")
+					}
 				default:
 					box = m.styles.muted.Render("[ ]")
 					if grant != nil && grant.ExpiredAt(now) {

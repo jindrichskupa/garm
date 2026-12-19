@@ -52,7 +52,7 @@ func New(cfg config.AWSConfig) *Provider {
 	}
 	return &Provider{
 		cfg:   cfg,
-		now:   time.Now,
+		now:   func() time.Time { return time.Now().UTC().Round(0) },
 		cache: make(map[string]cacheEntry),
 	}
 }

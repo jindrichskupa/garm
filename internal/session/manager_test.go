@@ -184,4 +184,30 @@ func TestAskQueueApproveAndTimeout(t *testing.T) {
 	if pol != config.PolicyAllow {
 		t.Fatalf("expected prod to now be allowed, got %s", pol)
 	}
+
+	// Once the 15m approval expires, an `ask` profile must fall back to PolicyAsk (not hard deny).
+	now = now.Add(16 * time.Minute)
+	polAfter, reason, _ := mgr.Authorize(s.Session.ID, "aws", "prod")
+	if polAfter != config.PolicyAsk || reason != "grant expired" {
+		t.Fatalf("expected expired ask-profile grant to re-prompt (PolicyAsk), got %s (%s)", polAfter, reason)
+	}
+}
+
+func TestGrantExpiredAtUsesWallClock(t *testing.T) {
+	// wallNow strips monotonic readings so laptop sleep cannot stretch TTLs.
+	n := wallNow()
+	if n.String() != n.Round(0).String() {
+		t.Fatalf("wallNow must strip monotonic clock reading, got %s", n.String())
+	}
+
+	// Simulate an ExpiresAt created from time.Now() (which carries monotonic clock)
+	// compared against a wall-clock time after expiry.
+	base := time.Now()
+	g := Grant{ExpiresAt: base.Add(-1 * time.Second)}
+	if !g.ExpiredAt(base) {
+		t.Fatal("expected grant to be expired")
+	}
+	if !g.ExpiredAt(base.Round(0)) {
+		t.Fatal("expected grant to be expired against stripped wall clock")
+	}
 }

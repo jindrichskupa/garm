@@ -45,9 +45,10 @@ func (g Grant) Target() string {
 	return TargetKey(g.Provider, g.Profile)
 }
 
-// ExpiredAt reports whether the grant is expired at time t.
+// ExpiredAt reports whether the grant is expired at wall-clock time t.
+// Monotonic clock readings are stripped so laptop sleep/suspend cannot stretch grant TTLs.
 func (g Grant) ExpiredAt(t time.Time) bool {
-	return !g.ExpiresAt.IsZero() && !t.Before(g.ExpiresAt)
+	return !g.ExpiresAt.IsZero() && !t.Round(0).Before(g.ExpiresAt.Round(0))
 }
 
 // Session represents a single running agent session registered with garmd.
@@ -169,7 +170,7 @@ func NewManager(cfg *config.Config, registry *provider.Registry) *Manager {
 	return &Manager{
 		cfg:      cfg,
 		registry: registry,
-		now:      time.Now,
+		now:      wallNow,
 		pidAlive: processAlive,
 		sessions: make(map[string]*Session),
 		byToken:  make(map[[32]byte]string),
@@ -178,6 +179,10 @@ func NewManager(cfg *config.Config, registry *provider.Registry) *Manager {
 		auditCap: defaultAuditCapacity,
 		subs:     make(map[uint64]chan AuditEvent),
 	}
+}
+
+func wallNow() time.Time {
+	return time.Now().UTC().Round(0)
 }
 
 // SetClock overrides the time source (intended for tests).
@@ -551,6 +556,9 @@ func (m *Manager) Authorize(sessionID, prov, prof string) (config.Policy, string
 	key := TargetKey(prov, prof)
 	if g, ok := sess.Grants[key]; ok {
 		if g.ExpiredAt(now) {
+			if meta, ok := m.profileMeta(prov, prof); ok && meta.Policy == config.PolicyAsk {
+				return config.PolicyAsk, "grant expired", nil
+			}
 			return config.PolicyDeny, "grant expired", nil
 		}
 		return g.Policy, "session grant", nil
