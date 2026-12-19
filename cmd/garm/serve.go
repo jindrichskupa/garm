@@ -14,6 +14,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/jindrichskupa/garm/internal/config"
+	"github.com/jindrichskupa/garm/internal/notify"
 	"github.com/jindrichskupa/garm/internal/provider"
 	awsprov "github.com/jindrichskupa/garm/internal/provider/aws"
 	"github.com/jindrichskupa/garm/internal/server"
@@ -51,6 +52,10 @@ func newServeCmd(opts *rootOpts) *cobra.Command {
 
 			reg := provider.NewRegistry(awsprov.New(cfg.AWS))
 			mgr := session.NewManager(cfg, reg)
+			notifier := notify.New(cfg.Notifications, func(err error) {
+				logger.Warn("ask notification failed", "err", err)
+			})
+			mgr.SetAskNotifier(notifier.NotifyAskAsync)
 			restored := 0
 			if cfg.StateFile != "" {
 				n, err := mgr.SetStateFile(cfg.StateFile)
@@ -94,6 +99,7 @@ func newServeCmd(opts *rootOpts) *cobra.Command {
 
 				reg.Set(awsprov.New(newCfg.AWS))
 				mgr.UpdateConfig(newCfg)
+				notifier.UpdateConfig(newCfg.Notifications)
 				srv.UpdateConfig(newCfg)
 
 				logger.Info("config reloaded",

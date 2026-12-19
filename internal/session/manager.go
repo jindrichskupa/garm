@@ -154,17 +154,18 @@ type Manager struct {
 	now      func() time.Time
 	pidAlive func(int) bool
 
-	saveMu    sync.Mutex
-	mu        sync.RWMutex
-	stateFile string
-	sessions  map[string]*Session
-	byToken   map[[32]byte]string
-	asks      map[string]*pendingAskEntry
-	audit     []AuditEvent
-	auditCap  int
-	nextSeq   uint64
-	subs      map[uint64]chan AuditEvent
-	nextSubID uint64
+	saveMu      sync.Mutex
+	mu          sync.RWMutex
+	stateFile   string
+	askNotifier func(PendingAsk)
+	sessions    map[string]*Session
+	byToken     map[[32]byte]string
+	asks        map[string]*pendingAskEntry
+	audit       []AuditEvent
+	auditCap    int
+	nextSeq     uint64
+	subs        map[uint64]chan AuditEvent
+	nextSubID   uint64
 }
 
 // NewManager creates a Manager backed by cfg and registry.
@@ -199,6 +200,13 @@ func (m *Manager) SetPIDChecker(fn func(int) bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.pidAlive = fn
+}
+
+// SetAskNotifier registers a callback invoked whenever a new JIT ask request is queued.
+func (m *Manager) SetAskNotifier(fn func(PendingAsk)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.askNotifier = fn
 }
 
 // UpdateConfig hot-swaps the active configuration while preserving live sessions and tokens.
@@ -610,6 +618,7 @@ func (m *Manager) WaitForApproval(ctx context.Context, sessionID, prov, prof str
 		ch: make(chan askResolution, 1),
 	}
 	m.asks[askID] = entry
+	notifyFn := m.askNotifier
 	ev := m.appendAuditLocked(AuditEvent{
 		Timestamp: now,
 		Event:     "ask_created",
@@ -622,6 +631,9 @@ func (m *Manager) WaitForApproval(ctx context.Context, sessionID, prov, prof str
 	})
 	m.mu.Unlock()
 
+	if notifyFn != nil {
+		notifyFn(entry.ask)
+	}
 	m.broadcast(ev)
 
 	timer := time.NewTimer(timeout)

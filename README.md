@@ -48,7 +48,7 @@ garm ui
 garm run -- claude
 ```
 
-`garm serve` automatically live-reloads `~/.config/garm/config.yaml` on save (and also responds to `garm reload` or `SIGHUP`).
+`garm serve` automatically live-reloads `~/.config/garm/config.yaml` on save (and also responds to `garm reload` or `SIGHUP`), persists session token hashes across restarts (`~/.local/state/garm/state.json`), and sends desktop notifications (`terminal-notifier` / `osascript` on macOS, `notify-send` on Linux, or custom `notifications.command`) whenever a JIT `ask` approval arrives.
 
 ### Using Classic `~/.aws` Profiles (`backend: "aws-cli"`)
 

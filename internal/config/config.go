@@ -68,14 +68,30 @@ func (d Duration) MarshalYAML() (any, error) {
 
 // Config is the root configuration for garm.
 type Config struct {
-	AgentSocket   string     `yaml:"agent_socket"`
-	AgentHTTP     string     `yaml:"agent_http"`
-	AdminSocket   string     `yaml:"admin_socket"`
-	StateFile     string     `yaml:"state_file"`
-	DefaultPolicy Policy     `yaml:"default_policy"`
-	AskTimeout    Duration   `yaml:"ask_timeout"`
-	AWS           AWSConfig  `yaml:"aws"`
-	Rules         []PathRule `yaml:"rules"`
+	AgentSocket   string              `yaml:"agent_socket"`
+	AgentHTTP     string              `yaml:"agent_http"`
+	AdminSocket   string              `yaml:"admin_socket"`
+	StateFile     string              `yaml:"state_file"`
+	DefaultPolicy Policy              `yaml:"default_policy"`
+	AskTimeout    Duration            `yaml:"ask_timeout"`
+	Notifications NotificationsConfig `yaml:"notifications"`
+	AWS           AWSConfig           `yaml:"aws"`
+	Rules         []PathRule          `yaml:"rules"`
+}
+
+// NotificationsConfig controls desktop / custom notifications when a JIT ask request arrives.
+type NotificationsConfig struct {
+	Enabled *bool  `yaml:"enabled,omitempty"`
+	Sound   string `yaml:"sound,omitempty"`
+	Command string `yaml:"command,omitempty"`
+}
+
+// IsEnabled reports whether notifications are enabled (defaults to true when omitted).
+func (n NotificationsConfig) IsEnabled() bool {
+	if n.Enabled == nil {
+		return true
+	}
+	return *n.Enabled
 }
 
 // AWSConfig configures the AWS credential provider.
@@ -130,6 +146,7 @@ func DefaultPath() string {
 
 // DefaultConfig returns a Config populated with safe defaults.
 func DefaultConfig() *Config {
+	enabled := true
 	return &Config{
 		AgentSocket:   ExpandPath("~/.local/state/garm/agent.sock"),
 		AgentHTTP:     "127.0.0.1:17492",
@@ -137,6 +154,10 @@ func DefaultConfig() *Config {
 		StateFile:     ExpandPath("~/.local/state/garm/state.json"),
 		DefaultPolicy: PolicyDeny,
 		AskTimeout:    Duration{Duration: 45 * time.Second},
+		Notifications: NotificationsConfig{
+			Enabled: &enabled,
+			Sound:   "Glass",
+		},
 		AWS: AWSConfig{
 			Backend:  "credsd",
 			CredsBin: "creds",
@@ -191,6 +212,12 @@ func Parse(data []byte) (*Config, error) {
 	}
 	if _, ok := rawMap["state_file"]; !ok {
 		cfg.StateFile = "~/.local/state/garm/state.json"
+	}
+	// Preserve explicitly empty notifications.sound (for silent notifications).
+	if rawNotif, ok := rawMap["notifications"].(map[string]any); ok {
+		if _, hasSound := rawNotif["sound"]; !hasSound {
+			cfg.Notifications.Sound = "Glass"
+		}
 	}
 
 	cfg.applyDefaultsAndExpand()
