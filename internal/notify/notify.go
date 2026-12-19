@@ -105,24 +105,11 @@ func (n *Notifier) NotifyAsk(ctx context.Context, ask session.PendingAsk) error 
 }
 
 func notifyDarwin(ctx context.Context, lookPath func(string) (string, error), askID, title, subtitle, message, sound string) error {
-	// Prefer terminal-notifier when installed: works cleanly from LaunchAgents / brew services.
-	if bin, err := lookPath("terminal-notifier"); err == nil {
-		args := []string{
-			"-title", title,
-			"-subtitle", subtitle,
-			"-message", message,
-			"-group", "garm-" + askID,
-		}
-		if sound != "" {
-			args = append(args, "-sound", sound)
-		}
-		if out, err := exec.CommandContext(ctx, bin, args...).CombinedOutput(); err != nil {
-			return fmt.Errorf("terminal-notifier failed: %w (%s)", err, strings.TrimSpace(string(out)))
-		}
-		return nil
-	}
+	var firstErr error
 
-	// Fallback to built-in osascript using argv (immune to string escaping / injection).
+	// Prefer built-in osascript (using argv so it's immune to escaping/injection).
+	// Homebrew's terminal-notifier often fails with exit 3 on modern macOS unless
+	// explicitly granted notification permission in System Settings.
 	if bin, err := lookPath("osascript"); err == nil {
 		var args []string
 		if sound != "" {
@@ -140,11 +127,31 @@ func notifyDarwin(ctx context.Context, lookPath func(string) (string, error), as
 				"--", message, title, subtitle,
 			}
 		}
-		if out, err := exec.CommandContext(ctx, bin, args...).CombinedOutput(); err != nil {
-			return fmt.Errorf("osascript notification failed: %w (%s)", err, strings.TrimSpace(string(out)))
+		if out, err := exec.CommandContext(ctx, bin, args...).CombinedOutput(); err == nil {
+			return nil
+		} else {
+			firstErr = fmt.Errorf("osascript notification failed: %w (%s)", err, strings.TrimSpace(string(out)))
 		}
 	}
-	return nil
+
+	// Fallback to terminal-notifier if osascript is unavailable or failed.
+	if bin, err := lookPath("terminal-notifier"); err == nil {
+		args := []string{
+			"-title", title,
+			"-subtitle", subtitle,
+			"-message", message,
+			"-group", "garm-" + askID,
+		}
+		if sound != "" {
+			args = append(args, "-sound", sound)
+		}
+		if out, err := exec.CommandContext(ctx, bin, args...).CombinedOutput(); err == nil {
+			return nil
+		} else if firstErr == nil {
+			firstErr = fmt.Errorf("terminal-notifier failed: %w (%s)", err, strings.TrimSpace(string(out)))
+		}
+	}
+	return firstErr
 }
 
 func notifyLinux(ctx context.Context, lookPath func(string) (string, error), title, subtitle, message string) error {

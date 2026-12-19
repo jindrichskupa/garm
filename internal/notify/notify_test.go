@@ -59,11 +59,15 @@ func TestNotifyCustomCommandAndDisable(t *testing.T) {
 	}
 }
 
-func TestNotifyDarwinPrefersTerminalNotifierAndFallsBackToOsascript(t *testing.T) {
+func TestNotifyDarwinPrefersOsascriptAndFallsBackToTerminalNotifier(t *testing.T) {
 	dir := t.TempDir()
 	logFile := filepath.Join(dir, "args.log")
 	mockBin := filepath.Join(dir, "mock-notifier")
 	if err := os.WriteFile(mockBin, []byte(fmt.Sprintf("#!/bin/sh\necho \"$@\" >> %q\n", logFile)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	failBin := filepath.Join(dir, "fail-osascript")
+	if err := os.WriteFile(failBin, []byte("#!/bin/sh\necho denied >&2\nexit 3\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
@@ -75,21 +79,10 @@ func TestNotifyDarwinPrefersTerminalNotifierAndFallsBackToOsascript(t *testing.T
 		ExpiresAt: time.Now().UTC().Add(30 * time.Second),
 	}
 
-	// 1. terminal-notifier path.
+	// 1. osascript primary path.
 	enabled := true
 	n := New(config.NotificationsConfig{Enabled: &enabled, Sound: "Glass"}, nil)
 	n.goos = "darwin"
-	n.lookPath = func(name string) (string, error) {
-		if name == "terminal-notifier" {
-			return mockBin, nil
-		}
-		return "", errors.New("not found")
-	}
-	if err := n.NotifyAsk(context.Background(), ask); err != nil {
-		t.Fatalf("terminal-notifier path failed: %v", err)
-	}
-
-	// 2. osascript fallback path.
 	n.lookPath = func(name string) (string, error) {
 		if name == "osascript" {
 			return mockBin, nil
@@ -97,7 +90,22 @@ func TestNotifyDarwinPrefersTerminalNotifierAndFallsBackToOsascript(t *testing.T
 		return "", errors.New("not found")
 	}
 	if err := n.NotifyAsk(context.Background(), ask); err != nil {
-		t.Fatalf("osascript fallback failed: %v", err)
+		t.Fatalf("osascript path failed: %v", err)
+	}
+
+	// 2. When osascript fails, falls back to terminal-notifier.
+	n.lookPath = func(name string) (string, error) {
+		switch name {
+		case "osascript":
+			return failBin, nil
+		case "terminal-notifier":
+			return mockBin, nil
+		default:
+			return "", errors.New("not found")
+		}
+	}
+	if err := n.NotifyAsk(context.Background(), ask); err != nil {
+		t.Fatalf("terminal-notifier fallback failed: %v", err)
 	}
 
 	raw, err := os.ReadFile(logFile)
@@ -108,10 +116,10 @@ func TestNotifyDarwinPrefersTerminalNotifierAndFallsBackToOsascript(t *testing.T
 	if len(lines) != 2 {
 		t.Fatalf("expected 2 invocations, got %d:\n%s", len(lines), string(raw))
 	}
-	if !strings.Contains(lines[0], "-group garm-ask_99") || !strings.Contains(lines[0], "-sound Glass") {
-		t.Fatalf("unexpected terminal-notifier args: %s", lines[0])
+	if !strings.Contains(lines[0], "on run argv") || !strings.Contains(lines[0], "zkouska3 → aws:omnetic") {
+		t.Fatalf("unexpected osascript args: %s", lines[0])
 	}
-	if !strings.Contains(lines[1], "on run argv") || !strings.Contains(lines[1], "zkouska3 → aws:omnetic") {
-		t.Fatalf("unexpected osascript args: %s", lines[1])
+	if !strings.Contains(lines[1], "-group garm-ask_99") || !strings.Contains(lines[1], "-sound Glass") {
+		t.Fatalf("unexpected terminal-notifier args: %s", lines[1])
 	}
 }
