@@ -17,6 +17,7 @@ import (
 	"github.com/jindrichskupa/garm/internal/notify"
 	"github.com/jindrichskupa/garm/internal/provider"
 	awsprov "github.com/jindrichskupa/garm/internal/provider/aws"
+	gcpprov "github.com/jindrichskupa/garm/internal/provider/gcp"
 	"github.com/jindrichskupa/garm/internal/server"
 	"github.com/jindrichskupa/garm/internal/session"
 )
@@ -50,7 +51,10 @@ func newServeCmd(opts *rootOpts) *cobra.Command {
 				logger.Warn("config warning", "detail", w)
 			}
 
-			reg := provider.NewRegistry(awsprov.New(cfg.AWS))
+			reg := provider.NewRegistry(
+				awsprov.New(cfg.AWS),
+				gcpprov.New(cfg.GCP),
+			)
 			mgr := session.NewManager(cfg, reg)
 			notifier := notify.New(cfg.Notifications, func(err error) {
 				logger.Warn("notification failed", "err", err)
@@ -126,6 +130,7 @@ func newServeCmd(opts *rootOpts) *cobra.Command {
 				}
 
 				reg.Set(awsprov.New(newCfg.AWS))
+				reg.Set(gcpprov.New(newCfg.GCP))
 				mgr.UpdateConfig(newCfg)
 				notifier.UpdateConfig(newCfg.Notifications)
 				srv.UpdateConfig(newCfg)
@@ -137,6 +142,7 @@ func newServeCmd(opts *rootOpts) *cobra.Command {
 					"path", cfgPath,
 					"aws_backend", newCfg.AWS.Backend,
 					"aws_profiles", len(newCfg.AWS.Profiles),
+					"gcp_profiles", len(newCfg.GCP.Profiles),
 				)
 				return newCfg, nil
 			}
@@ -183,6 +189,7 @@ func newServeCmd(opts *rootOpts) *cobra.Command {
 				"agent_http", srv.BoundAgentHTTP(),
 				"aws_backend", cfg.AWS.Backend,
 				"aws_profiles", len(cfg.AWS.Profiles),
+				"gcp_profiles", len(cfg.GCP.Profiles),
 			)
 
 			<-ctx.Done()

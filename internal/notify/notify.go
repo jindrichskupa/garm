@@ -204,6 +204,10 @@ func IsLoginExpiredError(err error) bool {
 		"unauthorizedexception",
 		"aws sso login",
 		"creds login",
+		"gcloud auth login",
+		"reauthentication failed",
+		"invalid_grant",
+		"do not have an active account",
 		"needs login",
 		"login required",
 		"session has expired",
@@ -218,15 +222,27 @@ func IsLoginExpiredError(err error) bool {
 
 // LoginHint returns the recommended shell command to renew the expired upstream login.
 func LoginHint(cfg *config.Config, provName, profile string) string {
-	if provName == "aws" && cfg != nil {
-		if prof, ok := cfg.AWS.Profiles[profile]; ok {
-			if cfg.AWS.EffectiveBackend(prof) == "aws-cli" {
-				return "aws sso login --profile " + prof.Credential
+	switch provName {
+	case "aws":
+		if cfg != nil {
+			if prof, ok := cfg.AWS.Profiles[profile]; ok {
+				if cfg.AWS.EffectiveBackend(prof) == "aws-cli" {
+					return "aws sso login --profile " + prof.Credential
+				}
+				return "creds login"
 			}
-			return "creds login"
 		}
+		return "aws sso login"
+	case "gcp":
+		if cfg != nil {
+			if prof, ok := cfg.GCP.Profiles[profile]; ok && prof.Account != "" {
+				return "gcloud auth login " + prof.Account
+			}
+		}
+		return "gcloud auth login"
+	default:
+		return "re-authenticate upstream credentials"
 	}
-	return "aws sso login"
 }
 
 func (n *Notifier) notifyDarwinDialog(

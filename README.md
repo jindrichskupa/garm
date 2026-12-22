@@ -13,11 +13,10 @@
   - Inside a sandbox (e.g. Claude Code `sandbox.network.allowUnixSockets`), allow **only** `agent.sock` while blocking `credsd`, `~/.aws`, and `admin.sock`.
 - **Admin Plane** (`~/.local/state/garm/admin.sock`, `0600` Unix socket only):
   - Used by `garm run`, admin CLI commands (`ls`, `grant`, `revoke`, `pause`, `asks`, `approve`, `deny`, `logs`, `status`, `reload`), and the interactive `garm ui` Bubble Tea TUI.
-- **AWS Provider (`credsd` + `aws-cli`)**:
-  - `credsd` backend: always passes `--agentic` to `creds get`, supports `--account`/`--role` and `--policy` (inline or `file://`).
-  - `aws-cli` backend: works directly with classic `~/.aws/config` & `~/.aws/credentials` (static keys, AWS SSO, `role_arn` + `session_policy`), monitoring `~/.aws/sso/cache` for expired SSO logins.
-  - Enforces global `deny_credentials` patterns before executing `creds`/`aws`, and coalesces concurrent fetches with singleflight + expiration-aware caching.
-  - Extensible `Provider` interface designed for future `gcp` and `azure` providers without rewriting the core broker.
+- **Cloud Providers (`aws`, `gcp`)**:
+  - **AWS (`credsd` + `aws-cli`)**: `credsd` always passes `--agentic` with `--account`/`--role`/`--policy`; `aws-cli` works directly with classic `~/.aws` (static keys, AWS SSO, `role_arn` + `session_policy`) and monitors `~/.aws/sso/cache`. Enforces `deny_credentials` guards + singleflight cache.
+  - **GCP (`gcloud`)**: mints short-lived OAuth2 tokens on the host via `gcloud auth print-access-token` with optional `--impersonate-service-account`, `--account`, `--project`, `--scopes`, `--lifetime`, `deny_projects` / `deny_service_accounts` guards, and singleflight cache. Inside `garm run`, isolates `CLOUDSDK_CONFIG` (zero `~/.config/gcloud` credentials) and runs a per-session loopback GCE metadata shim (`GCE_METADATA_HOST` / `GCE_METADATA_ROOT`) so **`gcloud`**, **Terraform (`google` provider + `backend "gcs"`)**, and Google Cloud SDKs authenticate and auto-refresh seamlessly.
+  - Extensible `Provider` interface designed for future `azure` support without rewriting the core broker.
 
 ## Install
 
@@ -79,10 +78,50 @@ aws:
 ```
 
 Inside a wrapped session:
-- All `AWS_*` and `CREDSD_*` environment variables are stripped.
-- `AWS_SHARED_CREDENTIALS_FILE=/dev/null` and `AWS_EC2_METADATA_DISABLED=true` are enforced.
-- `AWS_CONFIG_FILE` points to a temporary `0600` file containing zero secrets, wiring every profile via `credential_process = garm cred aws <profile>`.
-- When the command exits (or dies unexpectedly, caught by the PID reaper), the temporary config file and session token are automatically cleaned up.
+- All `AWS_*`, `CREDSD_*`, `GOOGLE_*`, `CLOUDSDK_*`, and `GCE_METADATA_*` environment variables are stripped.
+- `AWS_SHARED_CREDENTIALS_FILE=/dev/null` and `AWS_EC2_METADATA_DISABLED=true` are enforced; `AWS_CONFIG_FILE` points to a temporary `0600` file containing zero secrets.
+- When GCP profiles are configured, `CLOUDSDK_CONFIG` points to an isolated temporary `0700` directory with zero credentials and `GCE_METADATA_HOST` / `GCE_METADATA_ROOT` point to an ephemeral per-session loopback shim proxying token requests through `garmd` (automatically supporting `gcloud`, Terraform `google` provider, and Terraform `backend "gcs"`).
+- When the command exits (or dies unexpectedly, caught by the PID reaper), all temporary files, the metadata shim, and the session token are automatically cleaned up.
+
+### Using GCP (`gcloud` & Terraform with GCS State)
+
+Add a `gcp:` block to `~/.config/garm/config.yaml`:
+
+```yaml
+gcp:
+  deny_projects:
+    - "*-prod-root"
+    - "org-billing-*"
+  deny_service_accounts:
+    - "*owner@*"
+    - "*admin@*"
+  profiles:
+    dev:
+      project: "acme-dev-123"
+      impersonate_service_account: "agent-ro@acme-dev-123.iam.gserviceaccount.com"
+      max_ttl: "2h"
+    prod:
+      project: "acme-prod-456"
+      impersonate_service_account: "agent-ro@acme-prod-456.iam.gserviceaccount.com"
+      policy: "ask" # JIT approval via macOS dialog or `garm ui`
+      max_ttl: "30m"
+
+rules:
+  - match: "~/Src/acme/*"
+    gcp:
+      default_profile: "dev"
+      allow: ["dev"]
+      ask: ["prod"]
+```
+
+Then run `gcloud` or `terraform` (including GCS remote state) directly inside `garm run`:
+
+```bash
+garm run --allow gcp:dev --gcp-profile dev -- gcloud storage ls
+garm run --allow gcp:dev --gcp-profile dev -- terraform plan
+# Or fetch a raw access token explicitly:
+garm cred gcp dev --raw
+```
 
 ## Admin Commands & Interactive TUI
 

@@ -85,14 +85,15 @@ func (s *Session) Clone() *Session {
 
 // CreateRequest holds parameters for registering a new agent session.
 type CreateRequest struct {
-	Label          string        `json:"label"`
-	PID            int           `json:"pid,omitempty"`
-	WorkDir        string        `json:"work_dir,omitempty"`
-	Allow          []string      `json:"allow,omitempty"`
-	Ask            []string      `json:"ask,omitempty"`
-	Deny           []string      `json:"deny,omitempty"`
-	TTL            time.Duration `json:"ttl,omitempty"`
-	DefaultProfile string        `json:"default_profile,omitempty"`
+	Label             string        `json:"label"`
+	PID               int           `json:"pid,omitempty"`
+	WorkDir           string        `json:"work_dir,omitempty"`
+	Allow             []string      `json:"allow,omitempty"`
+	Ask               []string      `json:"ask,omitempty"`
+	Deny              []string      `json:"deny,omitempty"`
+	TTL               time.Duration `json:"ttl,omitempty"`
+	DefaultProfile    string        `json:"default_profile,omitempty"`
+	DefaultGCPProfile string        `json:"default_gcp_profile,omitempty"`
 }
 
 // CreateResult contains the created session snapshot and its one-time plaintext token.
@@ -278,37 +279,10 @@ func (m *Manager) Create(req CreateRequest) (*CreateResult, error) {
 		tokenHash:      hash,
 	}
 
-	// 1. Apply matching config path rules.
-	rule := m.cfg.MatchRules(req.WorkDir)
-	if rule.DefaultProfile != "" {
-		sess.DefaultProfile["aws"] = rule.DefaultProfile
-	}
-	for _, prof := range rule.Allow {
-		p, pr, err := ParseTarget(prof)
-		if err != nil {
-			continue
-		}
-		// Path rule allow respects profile-level "ask" policy; explicit CLI --allow overrides below.
-		effectivePolicy := config.PolicyAllow
-		if meta, ok := m.profileMeta(p, pr); ok && meta.Policy == config.PolicyAsk {
-			effectivePolicy = config.PolicyAsk
-		}
-		m.applyGrantLocked(sess, p, pr, effectivePolicy, req.TTL, now)
-	}
-	for _, prof := range rule.Ask {
-		p, pr, err := ParseTarget(prof)
-		if err != nil {
-			continue
-		}
-		m.applyGrantLocked(sess, p, pr, config.PolicyAsk, 0, now)
-	}
-	for _, prof := range rule.Deny {
-		p, pr, err := ParseTarget(prof)
-		if err != nil {
-			continue
-		}
-		m.applyGrantLocked(sess, p, pr, config.PolicyDeny, 0, now)
-	}
+	// 1. Apply matching config path rules (AWS + GCP).
+	matched := m.cfg.MatchAllRules(req.WorkDir)
+	m.applyProviderRuleLocked(sess, "aws", matched.AWS, req.TTL, now)
+	m.applyProviderRuleLocked(sess, "gcp", matched.GCP, req.TTL, now)
 
 	// 2. Apply explicit CLI/API overrides.
 	for _, target := range req.Allow {
@@ -342,6 +316,9 @@ func (m *Manager) Create(req CreateRequest) (*CreateResult, error) {
 			return nil, err
 		}
 		sess.DefaultProfile[p] = pr
+	}
+	if req.DefaultGCPProfile != "" {
+		sess.DefaultProfile["gcp"] = strings.TrimPrefix(strings.TrimSpace(req.DefaultGCPProfile), "gcp:")
 	}
 
 	m.sessions[sess.ID] = sess
@@ -796,6 +773,48 @@ func (m *Manager) Subscribe() (<-chan AuditEvent, func()) {
 		m.mu.Unlock()
 	}
 	return ch, unsub
+}
+
+func (m *Manager) applyProviderRuleLocked(sess *Session, defaultProv string, rule config.ProviderRule, ttl time.Duration, now time.Time) {
+	if rule.DefaultProfile != "" {
+		sess.DefaultProfile[defaultProv] = strings.TrimPrefix(rule.DefaultProfile, defaultProv+":")
+	}
+	parseWithDefault := func(target string) (string, string, error) {
+		target = strings.TrimSpace(target)
+		if strings.Contains(target, ":") {
+			return ParseTarget(target)
+		}
+		if target == "" {
+			return "", "", errors.New("empty profile target")
+		}
+		return defaultProv, target, nil
+	}
+	for _, prof := range rule.Allow {
+		p, pr, err := parseWithDefault(prof)
+		if err != nil {
+			continue
+		}
+		// Path rule allow respects profile-level "ask" policy; explicit CLI --allow overrides below.
+		effectivePolicy := config.PolicyAllow
+		if meta, ok := m.profileMeta(p, pr); ok && meta.Policy == config.PolicyAsk {
+			effectivePolicy = config.PolicyAsk
+		}
+		m.applyGrantLocked(sess, p, pr, effectivePolicy, ttl, now)
+	}
+	for _, prof := range rule.Ask {
+		p, pr, err := parseWithDefault(prof)
+		if err != nil {
+			continue
+		}
+		m.applyGrantLocked(sess, p, pr, config.PolicyAsk, 0, now)
+	}
+	for _, prof := range rule.Deny {
+		p, pr, err := parseWithDefault(prof)
+		if err != nil {
+			continue
+		}
+		m.applyGrantLocked(sess, p, pr, config.PolicyDeny, 0, now)
+	}
 }
 
 func (m *Manager) applyGrantLocked(sess *Session, prov, prof string, policy config.Policy, ttl time.Duration, now time.Time) *Grant {

@@ -21,13 +21,22 @@ var (
 	ErrUpstream = errors.New("upstream credential provider error")
 )
 
-// Credential represents a short-lived credential formatted for AWS credential_process.
+// Credential represents a short-lived credential formatted for AWS credential_process
+// or OAuth2 / GCP access tokens.
 type Credential struct {
-	Version         int       `json:"Version"`
-	AccessKeyID     string    `json:"AccessKeyId"`
-	SecretAccessKey string    `json:"SecretAccessKey"`
+	// AWS credential_process fields
+	Version         int       `json:"Version,omitempty"`
+	AccessKeyID     string    `json:"AccessKeyId,omitempty"`
+	SecretAccessKey string    `json:"SecretAccessKey,omitempty"`
 	SessionToken    string    `json:"SessionToken,omitempty"`
 	Expiration      time.Time `json:"Expiration,omitzero"`
+
+	// OAuth2 / GCP / Azure fields
+	AccessToken string `json:"access_token,omitempty"`
+	TokenType   string `json:"token_type,omitempty"`
+	ExpiresIn   int    `json:"expires_in,omitempty"`
+	Project     string `json:"project,omitempty"`
+	Account     string `json:"account,omitempty"`
 }
 
 // ProfileMeta exposes non-secret metadata for a configured virtual profile.
@@ -35,6 +44,8 @@ type ProfileMeta struct {
 	Provider string        `json:"provider"`
 	Name     string        `json:"name"`
 	Region   string        `json:"region,omitempty"`
+	Project  string        `json:"project,omitempty"`
+	Account  string        `json:"account,omitempty"`
 	Policy   config.Policy `json:"policy,omitempty"`
 	MaxTTL   time.Duration `json:"max_ttl,omitempty"`
 	Denied   bool          `json:"denied,omitempty"`

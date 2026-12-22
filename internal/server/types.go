@@ -15,14 +15,15 @@ type ErrorResponse struct {
 
 // CreateSessionRequest is the JSON payload for POST /admin/v1/sessions.
 type CreateSessionRequest struct {
-	Label          string   `json:"label"`
-	PID            int      `json:"pid,omitempty"`
-	WorkDir        string   `json:"work_dir,omitempty"`
-	Allow          []string `json:"allow,omitempty"`
-	Ask            []string `json:"ask,omitempty"`
-	Deny           []string `json:"deny,omitempty"`
-	TTL            string   `json:"ttl,omitempty"`
-	DefaultProfile string   `json:"default_profile,omitempty"`
+	Label             string   `json:"label"`
+	PID               int      `json:"pid,omitempty"`
+	WorkDir           string   `json:"work_dir,omitempty"`
+	Allow             []string `json:"allow,omitempty"`
+	Ask               []string `json:"ask,omitempty"`
+	Deny              []string `json:"deny,omitempty"`
+	TTL               string   `json:"ttl,omitempty"`
+	DefaultProfile    string   `json:"default_profile,omitempty"`
+	DefaultGCPProfile string   `json:"default_gcp_profile,omitempty"`
 }
 
 // CreateSessionResponse is returned by POST /admin/v1/sessions.

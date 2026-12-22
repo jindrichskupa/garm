@@ -77,6 +77,7 @@ type Config struct {
 	AskTimeout    Duration            `yaml:"ask_timeout"`
 	Notifications NotificationsConfig `yaml:"notifications"`
 	AWS           AWSConfig           `yaml:"aws"`
+	GCP           GCPConfig           `yaml:"gcp"`
 	Rules         []PathRule          `yaml:"rules"`
 }
 
@@ -132,18 +133,45 @@ type AWSProfile struct {
 	Backend           string   `yaml:"backend,omitempty"`
 }
 
-// PathRule applies automatic defaults/grants based on the agent's working directory.
-type PathRule struct {
-	Match string      `yaml:"match"`
-	AWS   AWSPathRule `yaml:"aws"`
+// GCPConfig configures the Google Cloud credential provider (via host `gcloud`).
+type GCPConfig struct {
+	GCloudBin           string                `yaml:"gcloud_bin,omitempty"`
+	GCloudConfigDir     string                `yaml:"gcloud_config_dir,omitempty"`
+	DenyProjects        []string              `yaml:"deny_projects,omitempty"`
+	DenyServiceAccounts []string              `yaml:"deny_service_accounts,omitempty"`
+	Profiles            map[string]GCPProfile `yaml:"profiles,omitempty"`
 }
 
-// AWSPathRule specifies AWS profile rules for a matched working directory.
-type AWSPathRule struct {
+// GCPProfile maps a virtual agent-facing GCP profile to `gcloud auth print-access-token` parameters.
+type GCPProfile struct {
+	Project                   string   `yaml:"project,omitempty"`
+	Account                   string   `yaml:"account,omitempty"`
+	ImpersonateServiceAccount string   `yaml:"impersonate_service_account,omitempty"`
+	Scopes                    []string `yaml:"scopes,omitempty"`
+	Lifetime                  Duration `yaml:"lifetime,omitempty"`
+	Policy                    Policy   `yaml:"policy,omitempty"`
+	MaxTTL                    Duration `yaml:"max_ttl,omitempty"`
+}
+
+// PathRule applies automatic defaults/grants based on the agent's working directory.
+type PathRule struct {
+	Match string          `yaml:"match"`
+	AWS   ProviderRule    `yaml:"aws"`
+	GCP   ProviderRule    `yaml:"gcp"`
+}
+
+// ProviderRule specifies profile rules for a matched working directory.
+type ProviderRule struct {
 	DefaultProfile string   `yaml:"default_profile,omitempty"`
 	Allow          []string `yaml:"allow,omitempty"`
 	Ask            []string `yaml:"ask,omitempty"`
 	Deny           []string `yaml:"deny,omitempty"`
+}
+
+// MatchedRules holds merged per-provider path rules for a working directory.
+type MatchedRules struct {
+	AWS ProviderRule
+	GCP ProviderRule
 }
 
 // DefaultPath returns the default configuration file path (~/.config/garm/config.yaml).
@@ -175,6 +203,10 @@ func DefaultConfig() *Config {
 			CredsBin: "creds",
 			AWSBin:   "aws",
 			Profiles: map[string]AWSProfile{},
+		},
+		GCP: GCPConfig{
+			GCloudBin: "gcloud",
+			Profiles:  map[string]GCPProfile{},
 		},
 	}
 }
@@ -304,6 +336,15 @@ func (c *Config) applyDefaultsAndExpand() {
 		}
 		c.AWS.Profiles[name] = prof
 	}
+	if c.GCP.GCloudBin == "" {
+		c.GCP.GCloudBin = "gcloud"
+	}
+	if c.GCP.GCloudConfigDir != "" {
+		c.GCP.GCloudConfigDir = ExpandPath(c.GCP.GCloudConfigDir)
+	}
+	if c.GCP.Profiles == nil {
+		c.GCP.Profiles = map[string]GCPProfile{}
+	}
 	for i := range c.Rules {
 		c.Rules[i].Match = ExpandPath(c.Rules[i].Match)
 	}
@@ -351,6 +392,27 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("aws.profiles.%s: set either session_policy or session_policy_file, not both", name)
 		}
 	}
+	for _, pat := range c.GCP.DenyProjects {
+		if _, err := path.Match(pat, "test"); err != nil {
+			return fmt.Errorf("invalid gcp.deny_projects pattern %q: %w", pat, err)
+		}
+	}
+	for _, pat := range c.GCP.DenyServiceAccounts {
+		if _, err := path.Match(pat, "test"); err != nil {
+			return fmt.Errorf("invalid gcp.deny_service_accounts pattern %q: %w", pat, err)
+		}
+	}
+	for name, prof := range c.GCP.Profiles {
+		if strings.TrimSpace(name) == "" {
+			return errors.New("gcp profile name must not be empty")
+		}
+		if strings.TrimSpace(prof.Project) == "" && strings.TrimSpace(prof.ImpersonateServiceAccount) == "" && strings.TrimSpace(prof.Account) == "" {
+			return fmt.Errorf("gcp.profiles.%s: at least one of project, account, or impersonate_service_account must be set", name)
+		}
+		if prof.Policy != "" && !prof.Policy.Valid() {
+			return fmt.Errorf("gcp.profiles.%s: invalid policy %q", name, prof.Policy)
+		}
+	}
 	return nil
 }
 
@@ -362,6 +424,20 @@ func (c *Config) Warnings() []string {
 			warnings = append(warnings, fmt.Sprintf(
 				"aws.profiles.%s references credential %q which is blocked by aws.deny_credentials pattern %q",
 				name, prof.Credential, pat,
+			))
+		}
+	}
+	for name, prof := range c.GCP.Profiles {
+		if matched, pat := c.GCP.MatchDeniedProject(prof.Project); matched {
+			warnings = append(warnings, fmt.Sprintf(
+				"gcp.profiles.%s references project %q which is blocked by gcp.deny_projects pattern %q",
+				name, prof.Project, pat,
+			))
+		}
+		if matched, pat := c.GCP.MatchDeniedServiceAccount(prof.ImpersonateServiceAccount); matched {
+			warnings = append(warnings, fmt.Sprintf(
+				"gcp.profiles.%s references service account %q which is blocked by gcp.deny_service_accounts pattern %q",
+				name, prof.ImpersonateServiceAccount, pat,
 			))
 		}
 	}
@@ -396,24 +472,73 @@ func (a AWSConfig) EffectiveBackend(prof AWSProfile) string {
 	return "credsd"
 }
 
-// MatchRules merges all path rules matching workDir in order.
-func (c *Config) MatchRules(workDir string) AWSPathRule {
-	var merged AWSPathRule
+// MatchDeniedProject reports whether project matches any pattern in gcp.deny_projects.
+func (g GCPConfig) MatchDeniedProject(project string) (bool, string) {
+	if project == "" {
+		return false, ""
+	}
+	for _, pat := range g.DenyProjects {
+		ok, err := path.Match(pat, project)
+		if err == nil && ok {
+			return true, pat
+		}
+	}
+	return false, ""
+}
+
+// MatchDeniedServiceAccount reports whether sa matches any pattern in gcp.deny_service_accounts.
+func (g GCPConfig) MatchDeniedServiceAccount(sa string) (bool, string) {
+	if sa == "" {
+		return false, ""
+	}
+	for _, pat := range g.DenyServiceAccounts {
+		ok, err := path.Match(pat, sa)
+		if err == nil && ok {
+			return true, pat
+		}
+	}
+	return false, ""
+}
+
+// IsProfileDenied reports whether prof violates either deny_projects or deny_service_accounts.
+func (g GCPConfig) IsProfileDenied(prof GCPProfile) (bool, string) {
+	if ok, pat := g.MatchDeniedProject(prof.Project); ok {
+		return true, fmt.Sprintf("project %q matches deny_projects pattern %q", prof.Project, pat)
+	}
+	if ok, pat := g.MatchDeniedServiceAccount(prof.ImpersonateServiceAccount); ok {
+		return true, fmt.Sprintf("service account %q matches deny_service_accounts pattern %q", prof.ImpersonateServiceAccount, pat)
+	}
+	return false, ""
+}
+
+// MatchRules merges all path rules matching workDir in order (legacy AWS-only helper).
+func (c *Config) MatchRules(workDir string) ProviderRule {
+	return c.MatchAllRules(workDir).AWS
+}
+
+// MatchAllRules merges all provider path rules matching workDir in order.
+func (c *Config) MatchAllRules(workDir string) MatchedRules {
+	var merged MatchedRules
 	if workDir == "" {
 		return merged
 	}
 	cleanDir := filepath.Clean(ExpandPath(workDir))
 	for _, rule := range c.Rules {
 		if matchWorkDir(rule.Match, cleanDir) {
-			if rule.AWS.DefaultProfile != "" {
-				merged.DefaultProfile = rule.AWS.DefaultProfile
-			}
-			merged.Allow = appendUnique(merged.Allow, rule.AWS.Allow...)
-			merged.Ask = appendUnique(merged.Ask, rule.AWS.Ask...)
-			merged.Deny = appendUnique(merged.Deny, rule.AWS.Deny...)
+			mergeProviderRule(&merged.AWS, rule.AWS)
+			mergeProviderRule(&merged.GCP, rule.GCP)
 		}
 	}
 	return merged
+}
+
+func mergeProviderRule(dst *ProviderRule, src ProviderRule) {
+	if src.DefaultProfile != "" {
+		dst.DefaultProfile = src.DefaultProfile
+	}
+	dst.Allow = appendUnique(dst.Allow, src.Allow...)
+	dst.Ask = appendUnique(dst.Ask, src.Ask...)
+	dst.Deny = appendUnique(dst.Deny, src.Deny...)
 }
 
 func matchWorkDir(pattern, dir string) bool {

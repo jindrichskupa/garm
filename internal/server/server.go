@@ -456,14 +456,15 @@ func (s *Server) handleAdminCreateSession(w http.ResponseWriter, r *http.Request
 	}
 
 	res, err := s.mgr.Create(session.CreateRequest{
-		Label:          req.Label,
-		PID:            req.PID,
-		WorkDir:        req.WorkDir,
-		Allow:          req.Allow,
-		Ask:            req.Ask,
-		Deny:           req.Deny,
-		TTL:            ttl,
-		DefaultProfile: req.DefaultProfile,
+		Label:             req.Label,
+		PID:               req.PID,
+		WorkDir:           req.WorkDir,
+		Allow:             req.Allow,
+		Ask:               req.Ask,
+		Deny:              req.Deny,
+		TTL:               ttl,
+		DefaultProfile:    req.DefaultProfile,
+		DefaultGCPProfile: req.DefaultGCPProfile,
 	})
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())

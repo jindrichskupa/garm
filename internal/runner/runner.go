@@ -12,10 +12,13 @@ import (
 
 // EnvOptions specifies the broker environment injected into a wrapped agent process.
 type EnvOptions struct {
-	Token         string
-	AgentSocket   string
-	AgentHTTP     string
-	AWSConfigFile string
+	Token           string
+	AgentSocket     string
+	AgentHTTP       string
+	AWSConfigFile   string
+	GCloudConfigDir string
+	GCPProject      string
+	GCEMetadataAddr string
 }
 
 // WriteAWSConfig creates a temporary secret-free AWS_CONFIG_FILE (0600) pointing each profile to `garm cred aws <profile>`.
@@ -80,13 +83,17 @@ func WriteAWSConfig(dir, garmBin string, profiles []provider.ProfileMeta, defaul
 	return path, nil
 }
 
-// SanitizeEnv strips all AWS_*, CREDSD_*, and GARM_* variables and injects broker-only settings.
+// SanitizeEnv strips all AWS_*, CREDSD_*, GOOGLE_*, CLOUDSDK_*, GCE_METADATA_*, and GARM_*
+// variables and injects broker-only settings.
 func SanitizeEnv(baseEnv []string, opts EnvOptions) []string {
-	out := make([]string, 0, len(baseEnv)+8)
+	out := make([]string, 0, len(baseEnv)+14)
 	for _, kv := range baseEnv {
 		key, _, _ := strings.Cut(kv, "=")
 		if strings.HasPrefix(key, "AWS_") ||
 			strings.HasPrefix(key, "CREDSD_") ||
+			strings.HasPrefix(key, "GOOGLE_") ||
+			strings.HasPrefix(key, "CLOUDSDK_") ||
+			strings.HasPrefix(key, "GCE_METADATA_") ||
 			strings.HasPrefix(key, "GARM_") {
 			continue
 		}
@@ -114,6 +121,22 @@ func SanitizeEnv(baseEnv []string, opts EnvOptions) []string {
 		"AWS_EC2_METADATA_DISABLED=true",
 		"AWS_SDK_LOAD_CONFIG=1",
 	)
+	if opts.GCloudConfigDir != "" {
+		out = append(out, "CLOUDSDK_CONFIG="+opts.GCloudConfigDir)
+	}
+	if opts.GCPProject != "" {
+		out = append(out,
+			"CLOUDSDK_CORE_PROJECT="+opts.GCPProject,
+			"GOOGLE_CLOUD_PROJECT="+opts.GCPProject,
+		)
+	}
+	if opts.GCEMetadataAddr != "" {
+		out = append(out,
+			"GCE_METADATA_HOST="+opts.GCEMetadataAddr,
+			"GCE_METADATA_ROOT="+opts.GCEMetadataAddr,
+			"GCE_METADATA_IP="+opts.GCEMetadataAddr,
+		)
+	}
 	return out
 }
 
