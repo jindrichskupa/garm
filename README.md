@@ -13,10 +13,10 @@
   - Inside a sandbox (e.g. Claude Code `sandbox.network.allowUnixSockets`), allow **only** `agent.sock` while blocking `credsd`, `~/.aws`, and `admin.sock`.
 - **Admin Plane** (`~/.local/state/garm/admin.sock`, `0600` Unix socket only):
   - Used by `garm run`, admin CLI commands (`ls`, `grant`, `revoke`, `pause`, `asks`, `approve`, `deny`, `logs`, `status`, `reload`), and the interactive `garm ui` Bubble Tea TUI.
-- **Cloud Providers (`aws`, `gcp`)**:
+- **Cloud Providers (`aws`, `gcp`, `azure`)**:
   - **AWS (`credsd` + `aws-cli`)**: `credsd` always passes `--agentic` with `--account`/`--role`/`--policy`; `aws-cli` works directly with classic `~/.aws` (static keys, AWS SSO, `role_arn` + `session_policy`) and monitors `~/.aws/sso/cache`. Enforces `deny_credentials` guards + singleflight cache.
   - **GCP (`gcloud`)**: mints short-lived OAuth2 tokens on the host via `gcloud auth print-access-token` with optional `--impersonate-service-account`, `--account`, `--project`, `--scopes`, `--lifetime`, `deny_projects` / `deny_service_accounts` guards, and singleflight cache. Inside `garm run`, isolates `CLOUDSDK_CONFIG` (zero `~/.config/gcloud` credentials) and runs a per-session loopback GCE metadata shim (`GCE_METADATA_HOST` / `GCE_METADATA_ROOT`) so **`gcloud`**, **Terraform (`google` provider + `backend "gcs"`)**, and Google Cloud SDKs authenticate and auto-refresh seamlessly.
-  - Extensible `Provider` interface designed for future `azure` support without rewriting the core broker.
+  - **Azure (`az`)**: mints short-lived tokens on the host via `az account get-access-token` with `--subscription`, `--tenant`, dynamic `?resource=` audiences (ARM, Blob Storage, Graph, etc.), `deny_subscriptions` / `deny_tenants` / `allowed_resources` guards (e.g. block Key Vault while allowing ARM + Storage), and per-resource singleflight cache. Inside `garm run`, isolates `AZURE_CONFIG_DIR` and injects `IDENTITY_ENDPOINT`/`IDENTITY_HEADER`, `MSI_ENDPOINT`/`MSI_SECRET`, and `ARM_USE_MSI=true` so **Terraform (`azurerm` + `backend "azurerm"`)**, **Azure SDKs (`DefaultAzureCredential`)**, and `az login --identity` work natively.
 
 ## Install
 
@@ -78,10 +78,11 @@ aws:
 ```
 
 Inside a wrapped session:
-- All `AWS_*`, `CREDSD_*`, `GOOGLE_*`, `CLOUDSDK_*`, and `GCE_METADATA_*` environment variables are stripped.
+- All `AWS_*`, `CREDSD_*`, `GOOGLE_*`, `CLOUDSDK_*`, `GCE_METADATA_*`, `AZURE_*`, `ARM_*`, `IDENTITY_*`, and `MSI_*` environment variables are stripped.
 - `AWS_SHARED_CREDENTIALS_FILE=/dev/null` and `AWS_EC2_METADATA_DISABLED=true` are enforced; `AWS_CONFIG_FILE` points to a temporary `0600` file containing zero secrets.
 - When GCP profiles are configured, `CLOUDSDK_CONFIG` points to an isolated temporary `0700` directory with zero credentials and `GCE_METADATA_HOST` / `GCE_METADATA_ROOT` point to an ephemeral per-session loopback shim proxying token requests through `garmd` (automatically supporting `gcloud`, Terraform `google` provider, and Terraform `backend "gcs"`).
-- When the command exits (or dies unexpectedly, caught by the PID reaper), all temporary files, the metadata shim, and the session token are automatically cleaned up.
+- When Azure profiles are configured, `AZURE_CONFIG_DIR` points to an isolated empty `0700` directory and `IDENTITY_ENDPOINT` / `MSI_ENDPOINT` / `ARM_USE_MSI=true` point to `garmd`'s `/v1/azure/{profile}` endpoint authenticated by `GARM_TOKEN`.
+- When the command exits (or dies unexpectedly, caught by the PID reaper), all temporary files, shims, and the session token are automatically cleaned up.
 
 ### Using GCP (`gcloud` & Terraform with GCS State)
 
@@ -121,6 +122,45 @@ garm run --allow gcp:dev --gcp-profile dev -- gcloud storage ls
 garm run --allow gcp:dev --gcp-profile dev -- terraform plan
 # Or fetch a raw access token explicitly:
 garm cred gcp dev --raw
+```
+
+### Using Azure (`IDENTITY_ENDPOINT`, Terraform `azurerm`, & `az`)
+
+Add an `azure:` block to `~/.config/garm/config.yaml`:
+
+```yaml
+azure:
+  deny_subscriptions:
+    - "00000000-prod-root-*"
+  profiles:
+    dev:
+      subscription: "11111111-2222-3333-4444-555555555555"
+      tenant: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+      # Optional: allow ARM + Blob Storage state, block Key Vault secrets
+      allowed_resources:
+        - "https://management.azure.com"
+        - "https://storage.azure.com"
+      max_ttl: "2h"
+    prod:
+      subscription: "99999999-8888-7777-6666-555555555555"
+      policy: "ask" # JIT approval via macOS dialog or `garm ui`
+      max_ttl: "30m"
+
+rules:
+  - match: "~/Src/my-azure-repo/*"
+    azure:
+      default_profile: "dev"
+      allow: ["dev"]
+      ask: ["prod"]
+```
+
+Then run Terraform (`azurerm` + `backend "azurerm"`), Azure SDK scripts (`DefaultAzureCredential`), or `az login --identity` inside `garm run`:
+
+```bash
+garm run --allow azure:dev --azure-profile dev -- terraform plan
+garm run --allow azure:dev --azure-profile dev -- sh -c 'az login --identity && az group list'
+# Or fetch a token for a specific resource audience:
+garm cred azure dev --resource https://storage.azure.com/ --raw
 ```
 
 ## Admin Commands & Interactive TUI

@@ -32,23 +32,29 @@ type Credential struct {
 	Expiration      time.Time `json:"Expiration,omitzero"`
 
 	// OAuth2 / GCP / Azure fields
-	AccessToken string `json:"access_token,omitempty"`
-	TokenType   string `json:"token_type,omitempty"`
-	ExpiresIn   int    `json:"expires_in,omitempty"`
-	Project     string `json:"project,omitempty"`
-	Account     string `json:"account,omitempty"`
+	AccessToken  string `json:"access_token,omitempty"`
+	TokenType    string `json:"token_type,omitempty"`
+	ExpiresIn    int    `json:"expires_in,omitempty"`
+	ExpiresOn    string `json:"expires_on,omitempty"`
+	Resource     string `json:"resource,omitempty"`
+	Project      string `json:"project,omitempty"`
+	Account      string `json:"account,omitempty"`
+	Subscription string `json:"subscription,omitempty"`
+	Tenant       string `json:"tenant,omitempty"`
 }
 
 // ProfileMeta exposes non-secret metadata for a configured virtual profile.
 type ProfileMeta struct {
-	Provider string        `json:"provider"`
-	Name     string        `json:"name"`
-	Region   string        `json:"region,omitempty"`
-	Project  string        `json:"project,omitempty"`
-	Account  string        `json:"account,omitempty"`
-	Policy   config.Policy `json:"policy,omitempty"`
-	MaxTTL   time.Duration `json:"max_ttl,omitempty"`
-	Denied   bool          `json:"denied,omitempty"`
+	Provider     string        `json:"provider"`
+	Name         string        `json:"name"`
+	Region       string        `json:"region,omitempty"`
+	Project      string        `json:"project,omitempty"`
+	Account      string        `json:"account,omitempty"`
+	Subscription string        `json:"subscription,omitempty"`
+	Tenant       string        `json:"tenant,omitempty"`
+	Policy       config.Policy `json:"policy,omitempty"`
+	MaxTTL       time.Duration `json:"max_ttl,omitempty"`
+	Denied       bool          `json:"denied,omitempty"`
 }
 
 // StatusItem describes the health/expiration state of an upstream credential source.
@@ -61,7 +67,7 @@ type StatusItem struct {
 	Message   string    `json:"message,omitempty"`
 }
 
-// Provider is the cloud-agnostic credential provider interface implemented by aws (and future gcp/azure).
+// Provider is the cloud-agnostic credential provider interface implemented by aws, gcp, and azure.
 type Provider interface {
 	Name() string
 	Get(ctx context.Context, profile string) (*Credential, error)
@@ -69,6 +75,13 @@ type Provider interface {
 	Profiles() []ProfileMeta
 	Profile(name string) (ProfileMeta, bool)
 	Invalidate(profile string)
+}
+
+// ResourceProvider is an optional extension implemented by providers (such as Azure)
+// whose token requests can target different resource audiences (e.g. ARM, Storage, Key Vault).
+type ResourceProvider interface {
+	Provider
+	GetWithResource(ctx context.Context, profile, resource string) (*Credential, error)
 }
 
 // Registry holds all registered cloud providers and supports live hot-swapping on config reload.

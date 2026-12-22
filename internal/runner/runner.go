@@ -12,13 +12,17 @@ import (
 
 // EnvOptions specifies the broker environment injected into a wrapped agent process.
 type EnvOptions struct {
-	Token           string
-	AgentSocket     string
-	AgentHTTP       string
-	AWSConfigFile   string
-	GCloudConfigDir string
-	GCPProject      string
-	GCEMetadataAddr string
+	Token                 string
+	AgentSocket           string
+	AgentHTTP             string
+	AWSConfigFile         string
+	GCloudConfigDir       string
+	GCPProject            string
+	GCEMetadataAddr       string
+	AzureConfigDir        string
+	AzureIdentityEndpoint string
+	AzureSubscription     string
+	AzureTenant           string
 }
 
 // WriteAWSConfig creates a temporary secret-free AWS_CONFIG_FILE (0600) pointing each profile to `garm cred aws <profile>`.
@@ -83,10 +87,10 @@ func WriteAWSConfig(dir, garmBin string, profiles []provider.ProfileMeta, defaul
 	return path, nil
 }
 
-// SanitizeEnv strips all AWS_*, CREDSD_*, GOOGLE_*, CLOUDSDK_*, GCE_METADATA_*, and GARM_*
-// variables and injects broker-only settings.
+// SanitizeEnv strips all AWS_*, CREDSD_*, GOOGLE_*, CLOUDSDK_*, GCE_METADATA_*,
+// AZURE_*, ARM_*, IDENTITY_*, MSI_*, and GARM_* variables and injects broker-only settings.
 func SanitizeEnv(baseEnv []string, opts EnvOptions) []string {
-	out := make([]string, 0, len(baseEnv)+14)
+	out := make([]string, 0, len(baseEnv)+22)
 	for _, kv := range baseEnv {
 		key, _, _ := strings.Cut(kv, "=")
 		if strings.HasPrefix(key, "AWS_") ||
@@ -94,6 +98,12 @@ func SanitizeEnv(baseEnv []string, opts EnvOptions) []string {
 			strings.HasPrefix(key, "GOOGLE_") ||
 			strings.HasPrefix(key, "CLOUDSDK_") ||
 			strings.HasPrefix(key, "GCE_METADATA_") ||
+			strings.HasPrefix(key, "AZURE_") ||
+			strings.HasPrefix(key, "ARM_") ||
+			key == "IDENTITY_ENDPOINT" ||
+			key == "IDENTITY_HEADER" ||
+			key == "MSI_ENDPOINT" ||
+			key == "MSI_SECRET" ||
 			strings.HasPrefix(key, "GARM_") {
 			continue
 		}
@@ -136,6 +146,25 @@ func SanitizeEnv(baseEnv []string, opts EnvOptions) []string {
 			"GCE_METADATA_ROOT="+opts.GCEMetadataAddr,
 			"GCE_METADATA_IP="+opts.GCEMetadataAddr,
 		)
+	}
+	if opts.AzureConfigDir != "" {
+		out = append(out, "AZURE_CONFIG_DIR="+opts.AzureConfigDir)
+	}
+	if opts.AzureIdentityEndpoint != "" {
+		out = append(out,
+			"IDENTITY_ENDPOINT="+opts.AzureIdentityEndpoint,
+			"IDENTITY_HEADER="+opts.Token,
+			"MSI_ENDPOINT="+opts.AzureIdentityEndpoint,
+			"MSI_SECRET="+opts.Token,
+			"ARM_USE_MSI=true",
+			"ARM_MSI_ENDPOINT="+opts.AzureIdentityEndpoint,
+		)
+	}
+	if opts.AzureSubscription != "" {
+		out = append(out, "ARM_SUBSCRIPTION_ID="+opts.AzureSubscription)
+	}
+	if opts.AzureTenant != "" {
+		out = append(out, "ARM_TENANT_ID="+opts.AzureTenant)
 	}
 	return out
 }

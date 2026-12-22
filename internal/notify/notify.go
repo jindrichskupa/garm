@@ -208,6 +208,9 @@ func IsLoginExpiredError(err error) bool {
 		"reauthentication failed",
 		"invalid_grant",
 		"do not have an active account",
+		"az login",
+		"aadsts",
+		"no subscriptions found",
 		"needs login",
 		"login required",
 		"session has expired",
@@ -240,6 +243,13 @@ func LoginHint(cfg *config.Config, provName, profile string) string {
 			}
 		}
 		return "gcloud auth login"
+	case "azure":
+		if cfg != nil {
+			if prof, ok := cfg.Azure.Profiles[profile]; ok && prof.Tenant != "" {
+				return "az login --tenant " + prof.Tenant
+			}
+		}
+		return "az login"
 	default:
 		return "re-authenticate upstream credentials"
 	}

@@ -17,12 +17,13 @@ func newCredCmd() *cobra.Command {
 		socketPath string
 		httpAddr   string
 		token      string
+		resource   string
 		rawToken   bool
 	)
 
 	cmd := &cobra.Command{
 		Use:   "cred <provider> <profile>",
-		Short: "Fetch a short-lived credential (AWS credential_process or GCP access token)",
+		Short: "Fetch a short-lived credential (AWS credential_process, GCP, or Azure access token)",
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			prov, profile := args[0], args[1]
@@ -41,7 +42,7 @@ func newCredCmd() *cobra.Command {
 			}
 
 			agent := client.NewAgent(sock, addr, tok)
-			data, err := agent.FetchCredential(cmd.Context(), prov, profile)
+			data, err := agent.FetchCredentialWithResource(cmd.Context(), prov, profile, resource)
 			if err != nil {
 				return err
 			}
@@ -64,6 +65,7 @@ func newCredCmd() *cobra.Command {
 	cmd.Flags().StringVar(&socketPath, "socket", "", "agent Unix socket path (defaults to $GARM_SOCKET)")
 	cmd.Flags().StringVar(&httpAddr, "addr", "", "agent HTTP loopback URL (defaults to $GARM_ADDR)")
 	cmd.Flags().StringVar(&token, "token", "", "session token (defaults to $GARM_TOKEN)")
+	cmd.Flags().StringVar(&resource, "resource", "", "optional resource audience (e.g. https://storage.azure.com/ for Azure)")
 	cmd.Flags().BoolVar(&rawToken, "raw", false, "print only the raw OAuth2 access_token (for GCP/Azure)")
 	return cmd
 }

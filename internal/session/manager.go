@@ -85,15 +85,16 @@ func (s *Session) Clone() *Session {
 
 // CreateRequest holds parameters for registering a new agent session.
 type CreateRequest struct {
-	Label             string        `json:"label"`
-	PID               int           `json:"pid,omitempty"`
-	WorkDir           string        `json:"work_dir,omitempty"`
-	Allow             []string      `json:"allow,omitempty"`
-	Ask               []string      `json:"ask,omitempty"`
-	Deny              []string      `json:"deny,omitempty"`
-	TTL               time.Duration `json:"ttl,omitempty"`
-	DefaultProfile    string        `json:"default_profile,omitempty"`
-	DefaultGCPProfile string        `json:"default_gcp_profile,omitempty"`
+	Label               string        `json:"label"`
+	PID                 int           `json:"pid,omitempty"`
+	WorkDir             string        `json:"work_dir,omitempty"`
+	Allow               []string      `json:"allow,omitempty"`
+	Ask                 []string      `json:"ask,omitempty"`
+	Deny                []string      `json:"deny,omitempty"`
+	TTL                 time.Duration `json:"ttl,omitempty"`
+	DefaultProfile      string        `json:"default_profile,omitempty"`
+	DefaultGCPProfile   string        `json:"default_gcp_profile,omitempty"`
+	DefaultAzureProfile string        `json:"default_azure_profile,omitempty"`
 }
 
 // CreateResult contains the created session snapshot and its one-time plaintext token.
@@ -279,10 +280,11 @@ func (m *Manager) Create(req CreateRequest) (*CreateResult, error) {
 		tokenHash:      hash,
 	}
 
-	// 1. Apply matching config path rules (AWS + GCP).
+	// 1. Apply matching config path rules (AWS + GCP + Azure).
 	matched := m.cfg.MatchAllRules(req.WorkDir)
 	m.applyProviderRuleLocked(sess, "aws", matched.AWS, req.TTL, now)
 	m.applyProviderRuleLocked(sess, "gcp", matched.GCP, req.TTL, now)
+	m.applyProviderRuleLocked(sess, "azure", matched.Azure, req.TTL, now)
 
 	// 2. Apply explicit CLI/API overrides.
 	for _, target := range req.Allow {
@@ -319,6 +321,9 @@ func (m *Manager) Create(req CreateRequest) (*CreateResult, error) {
 	}
 	if req.DefaultGCPProfile != "" {
 		sess.DefaultProfile["gcp"] = strings.TrimPrefix(strings.TrimSpace(req.DefaultGCPProfile), "gcp:")
+	}
+	if req.DefaultAzureProfile != "" {
+		sess.DefaultProfile["azure"] = strings.TrimPrefix(strings.TrimSpace(req.DefaultAzureProfile), "azure:")
 	}
 
 	m.sessions[sess.ID] = sess

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -23,14 +24,15 @@ import (
 
 func newRunCmd(opts *rootOpts) *cobra.Command {
 	var (
-		label             string
-		allow             []string
-		ask               []string
-		deny              []string
-		ttl               string
-		defaultProfile    string
-		defaultGCPProfile string
-		workDir           string
+		label               string
+		allow               []string
+		ask                 []string
+		deny                []string
+		ttl                 string
+		defaultProfile      string
+		defaultGCPProfile   string
+		defaultAzureProfile string
+		workDir             string
 	)
 
 	cmd := &cobra.Command{
@@ -57,15 +59,16 @@ func newRunCmd(opts *rootOpts) *cobra.Command {
 
 			ctx := cmd.Context()
 			created, err := admin.CreateSession(ctx, server.CreateSessionRequest{
-				Label:             label,
-				PID:               os.Getpid(),
-				WorkDir:           wd,
-				Allow:             allow,
-				Ask:               ask,
-				Deny:              deny,
-				TTL:               ttl,
-				DefaultProfile:    defaultProfile,
-				DefaultGCPProfile: defaultGCPProfile,
+				Label:               label,
+				PID:                 os.Getpid(),
+				WorkDir:             wd,
+				Allow:               allow,
+				Ask:                 ask,
+				Deny:                deny,
+				TTL:                 ttl,
+				DefaultProfile:      defaultProfile,
+				DefaultGCPProfile:   defaultGCPProfile,
+				DefaultAzureProfile: defaultAzureProfile,
 			})
 			if err != nil {
 				return err
@@ -87,6 +90,8 @@ func newRunCmd(opts *rootOpts) *cobra.Command {
 			loadedAWSNames := make([]string, 0)
 			loadedGCP := make(map[string]provider.ProfileMeta)
 			loadedGCPNames := make([]string, 0)
+			loadedAzure := make(map[string]provider.ProfileMeta)
+			loadedAzureNames := make([]string, 0)
 			for _, p := range created.Profiles {
 				switch p.Provider {
 				case "aws":
@@ -95,12 +100,15 @@ func newRunCmd(opts *rootOpts) *cobra.Command {
 				case "gcp":
 					loadedGCP[p.Name] = p
 					loadedGCPNames = append(loadedGCPNames, p.Name)
+				case "azure":
+					loadedAzure[p.Name] = p
+					loadedAzureNames = append(loadedAzureNames, p.Name)
 				}
 			}
 
 			// Resolve AWS default profile.
 			defAWS := ""
-			if defaultProfile != "" && !strings.HasPrefix(defaultProfile, "gcp:") {
+			if defaultProfile != "" && !strings.HasPrefix(defaultProfile, "gcp:") && !strings.HasPrefix(defaultProfile, "azure:") {
 				defAWS = strings.TrimPrefix(defaultProfile, "aws:")
 				if !loadedAWS[defAWS] {
 					return fmt.Errorf("aws profile %q is not loaded in garmd (loaded: %v) — check config.yaml", defAWS, loadedAWSNames)
@@ -177,18 +185,79 @@ func newRunCmd(opts *rootOpts) *cobra.Command {
 				gceMetaAddr = metaSrv.Addr()
 			}
 
+			// Resolve Azure default profile, isolate AZURE_CONFIG_DIR, and wire IDENTITY_ENDPOINT.
+			defAzure := strings.TrimPrefix(defaultAzureProfile, "azure:")
+			if defAzure == "" && strings.HasPrefix(defaultProfile, "azure:") {
+				defAzure = strings.TrimPrefix(defaultProfile, "azure:")
+			}
+			if defAzure != "" {
+				if _, ok := loadedAzure[defAzure]; !ok {
+					return fmt.Errorf("azure profile %q is not loaded in garmd (loaded: %v) — check config.yaml", defAzure, loadedAzureNames)
+				}
+			} else if created.Session != nil {
+				defAzure = created.Session.DefaultProfile["azure"]
+				if defAzure != "" {
+					if _, ok := loadedAzure[defAzure]; !ok {
+						fmt.Fprintf(os.Stderr, "garm: warning: rule azure default_profile %q is not loaded in garmd (loaded: %v)\n", defAzure, loadedAzureNames)
+						defAzure = ""
+					}
+				}
+			}
+
+			var azureDir, azureEndpoint, azureSub, azureTenant string
+			if len(loadedAzure) > 0 {
+				azureDir, err = runner.WriteAzureConfigDir("")
+				if err != nil {
+					return err
+				}
+				defer func() {
+					_ = os.RemoveAll(azureDir)
+				}()
+
+				if meta, ok := loadedAzure[defAzure]; ok {
+					azureSub = meta.Subscription
+					azureTenant = meta.Tenant
+				}
+
+				if defAzure != "" {
+					if created.AgentHTTP != "" {
+						base := created.AgentHTTP
+						if !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
+							base = "http://" + base
+						}
+						azureEndpoint = strings.TrimRight(base, "/") + "/v1/azure/" + url.PathEscape(defAzure)
+					} else {
+						agentClient := client.NewAgent(created.AgentSocket, created.AgentHTTP, created.Token)
+						msiProxy, err := runner.StartAzureMSIProxy(defAzure, created.Token, func(reqCtx context.Context, prof, res string) ([]byte, error) {
+							return agentClient.FetchCredentialWithResource(reqCtx, "azure", prof, res)
+						})
+						if err != nil {
+							return err
+						}
+						defer func() {
+							_ = msiProxy.Close()
+						}()
+						azureEndpoint = msiProxy.Endpoint()
+					}
+				}
+			}
+
 			child := exec.Command(args[0], args[1:]...)
 			child.Stdin = os.Stdin
 			child.Stdout = os.Stdout
 			child.Stderr = os.Stderr
 			child.Env = runner.SanitizeEnv(os.Environ(), runner.EnvOptions{
-				Token:           created.Token,
-				AgentSocket:     created.AgentSocket,
-				AgentHTTP:       created.AgentHTTP,
-				AWSConfigFile:   awsCfgPath,
-				GCloudConfigDir: gcloudDir,
-				GCPProject:      gcpProject,
-				GCEMetadataAddr: gceMetaAddr,
+				Token:                 created.Token,
+				AgentSocket:           created.AgentSocket,
+				AgentHTTP:             created.AgentHTTP,
+				AWSConfigFile:         awsCfgPath,
+				GCloudConfigDir:       gcloudDir,
+				GCPProject:            gcpProject,
+				GCEMetadataAddr:       gceMetaAddr,
+				AzureConfigDir:        azureDir,
+				AzureIdentityEndpoint: azureEndpoint,
+				AzureSubscription:     azureSub,
+				AzureTenant:           azureTenant,
 			})
 
 			if err := child.Start(); err != nil {
@@ -230,8 +299,9 @@ func newRunCmd(opts *rootOpts) *cobra.Command {
 	cmd.Flags().StringSliceVar(&ask, "ask", nil, "profiles requiring JIT approval for this session")
 	cmd.Flags().StringSliceVar(&deny, "deny", nil, "profiles explicitly denied for this session")
 	cmd.Flags().StringVar(&ttl, "ttl", "", "TTL applied to allowed grants (e.g. 2h, 30m)")
-	cmd.Flags().StringVar(&defaultProfile, "profile", "", "default AWS profile written to [default] (or gcp:<profile>)")
+	cmd.Flags().StringVar(&defaultProfile, "profile", "", "default AWS profile written to [default] (or gcp:<profile> / azure:<profile>)")
 	cmd.Flags().StringVar(&defaultGCPProfile, "gcp-profile", "", "default GCP profile for gcloud and Terraform GCE metadata")
+	cmd.Flags().StringVar(&defaultAzureProfile, "azure-profile", "", "default Azure profile for IDENTITY_ENDPOINT / Terraform azurerm")
 	cmd.Flags().StringVar(&workDir, "workdir", "", "override working directory used for config path rules")
 
 	return cmd

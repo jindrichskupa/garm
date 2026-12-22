@@ -306,7 +306,17 @@ func (s *Server) handleAgentCredential(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cred, err := prov.Get(r.Context(), profile)
+	resource := strings.TrimSpace(r.URL.Query().Get("resource"))
+	if resource == "" {
+		resource = strings.TrimSpace(r.URL.Query().Get("scope"))
+	}
+
+	var cred *provider.Credential
+	if rp, ok := prov.(provider.ResourceProvider); ok && resource != "" {
+		cred, err = rp.GetWithResource(r.Context(), profile, resource)
+	} else {
+		cred, err = prov.Get(r.Context(), profile)
+	}
 	if err != nil {
 		switch {
 		case errors.Is(err, provider.ErrCredentialDenied):
@@ -456,15 +466,16 @@ func (s *Server) handleAdminCreateSession(w http.ResponseWriter, r *http.Request
 	}
 
 	res, err := s.mgr.Create(session.CreateRequest{
-		Label:             req.Label,
-		PID:               req.PID,
-		WorkDir:           req.WorkDir,
-		Allow:             req.Allow,
-		Ask:               req.Ask,
-		Deny:              req.Deny,
-		TTL:               ttl,
-		DefaultProfile:    req.DefaultProfile,
-		DefaultGCPProfile: req.DefaultGCPProfile,
+		Label:               req.Label,
+		PID:                 req.PID,
+		WorkDir:             req.WorkDir,
+		Allow:               req.Allow,
+		Ask:                 req.Ask,
+		Deny:                req.Deny,
+		TTL:                 ttl,
+		DefaultProfile:      req.DefaultProfile,
+		DefaultGCPProfile:   req.DefaultGCPProfile,
+		DefaultAzureProfile: req.DefaultAzureProfile,
 	})
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -733,7 +744,12 @@ func extractToken(r *http.Request) string {
 		}
 		return auth
 	}
-	return strings.TrimSpace(r.Header.Get("X-Garm-Token"))
+	for _, hdr := range []string{"X-Garm-Token", "X-IDENTITY-HEADER", "Secret"} {
+		if v := strings.TrimSpace(r.Header.Get(hdr)); v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 func writeSessionError(w http.ResponseWriter, err error) {

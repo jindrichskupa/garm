@@ -78,6 +78,7 @@ type Config struct {
 	Notifications NotificationsConfig `yaml:"notifications"`
 	AWS           AWSConfig           `yaml:"aws"`
 	GCP           GCPConfig           `yaml:"gcp"`
+	Azure         AzureConfig         `yaml:"azure"`
 	Rules         []PathRule          `yaml:"rules"`
 }
 
@@ -153,11 +154,31 @@ type GCPProfile struct {
 	MaxTTL                    Duration `yaml:"max_ttl,omitempty"`
 }
 
+// AzureConfig configures the Azure credential provider (via host `az` CLI).
+type AzureConfig struct {
+	AZBin             string                  `yaml:"az_bin,omitempty"`
+	AzureConfigDir    string                  `yaml:"azure_config_dir,omitempty"`
+	DenySubscriptions []string                `yaml:"deny_subscriptions,omitempty"`
+	DenyTenants       []string                `yaml:"deny_tenants,omitempty"`
+	Profiles          map[string]AzureProfile `yaml:"profiles,omitempty"`
+}
+
+// AzureProfile maps a virtual agent-facing Azure profile to `az account get-access-token` parameters.
+type AzureProfile struct {
+	Subscription     string   `yaml:"subscription,omitempty"`
+	Tenant           string   `yaml:"tenant,omitempty"`
+	Resource         string   `yaml:"resource,omitempty"`
+	AllowedResources []string `yaml:"allowed_resources,omitempty"`
+	Policy           Policy   `yaml:"policy,omitempty"`
+	MaxTTL           Duration `yaml:"max_ttl,omitempty"`
+}
+
 // PathRule applies automatic defaults/grants based on the agent's working directory.
 type PathRule struct {
-	Match string          `yaml:"match"`
-	AWS   ProviderRule    `yaml:"aws"`
-	GCP   ProviderRule    `yaml:"gcp"`
+	Match string       `yaml:"match"`
+	AWS   ProviderRule `yaml:"aws"`
+	GCP   ProviderRule `yaml:"gcp"`
+	Azure ProviderRule `yaml:"azure"`
 }
 
 // ProviderRule specifies profile rules for a matched working directory.
@@ -170,8 +191,9 @@ type ProviderRule struct {
 
 // MatchedRules holds merged per-provider path rules for a working directory.
 type MatchedRules struct {
-	AWS ProviderRule
-	GCP ProviderRule
+	AWS   ProviderRule
+	GCP   ProviderRule
+	Azure ProviderRule
 }
 
 // DefaultPath returns the default configuration file path (~/.config/garm/config.yaml).
@@ -207,6 +229,10 @@ func DefaultConfig() *Config {
 		GCP: GCPConfig{
 			GCloudBin: "gcloud",
 			Profiles:  map[string]GCPProfile{},
+		},
+		Azure: AzureConfig{
+			AZBin:    "az",
+			Profiles: map[string]AzureProfile{},
 		},
 	}
 }
@@ -345,6 +371,15 @@ func (c *Config) applyDefaultsAndExpand() {
 	if c.GCP.Profiles == nil {
 		c.GCP.Profiles = map[string]GCPProfile{}
 	}
+	if c.Azure.AZBin == "" {
+		c.Azure.AZBin = "az"
+	}
+	if c.Azure.AzureConfigDir != "" {
+		c.Azure.AzureConfigDir = ExpandPath(c.Azure.AzureConfigDir)
+	}
+	if c.Azure.Profiles == nil {
+		c.Azure.Profiles = map[string]AzureProfile{}
+	}
 	for i := range c.Rules {
 		c.Rules[i].Match = ExpandPath(c.Rules[i].Match)
 	}
@@ -413,6 +448,29 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("gcp.profiles.%s: invalid policy %q", name, prof.Policy)
 		}
 	}
+	for _, pat := range c.Azure.DenySubscriptions {
+		if _, err := path.Match(pat, "test"); err != nil {
+			return fmt.Errorf("invalid azure.deny_subscriptions pattern %q: %w", pat, err)
+		}
+	}
+	for _, pat := range c.Azure.DenyTenants {
+		if _, err := path.Match(pat, "test"); err != nil {
+			return fmt.Errorf("invalid azure.deny_tenants pattern %q: %w", pat, err)
+		}
+	}
+	for name, prof := range c.Azure.Profiles {
+		if strings.TrimSpace(name) == "" {
+			return errors.New("azure profile name must not be empty")
+		}
+		if prof.Policy != "" && !prof.Policy.Valid() {
+			return fmt.Errorf("azure.profiles.%s: invalid policy %q", name, prof.Policy)
+		}
+		for _, pat := range prof.AllowedResources {
+			if _, err := path.Match(pat, "test"); err != nil {
+				return fmt.Errorf("azure.profiles.%s: invalid allowed_resources pattern %q: %w", name, pat, err)
+			}
+		}
+	}
 	return nil
 }
 
@@ -438,6 +496,20 @@ func (c *Config) Warnings() []string {
 			warnings = append(warnings, fmt.Sprintf(
 				"gcp.profiles.%s references service account %q which is blocked by gcp.deny_service_accounts pattern %q",
 				name, prof.ImpersonateServiceAccount, pat,
+			))
+		}
+	}
+	for name, prof := range c.Azure.Profiles {
+		if matched, pat := c.Azure.MatchDeniedSubscription(prof.Subscription); matched {
+			warnings = append(warnings, fmt.Sprintf(
+				"azure.profiles.%s references subscription %q which is blocked by azure.deny_subscriptions pattern %q",
+				name, prof.Subscription, pat,
+			))
+		}
+		if matched, pat := c.Azure.MatchDeniedTenant(prof.Tenant); matched {
+			warnings = append(warnings, fmt.Sprintf(
+				"azure.profiles.%s references tenant %q which is blocked by azure.deny_tenants pattern %q",
+				name, prof.Tenant, pat,
 			))
 		}
 	}
@@ -511,6 +583,61 @@ func (g GCPConfig) IsProfileDenied(prof GCPProfile) (bool, string) {
 	return false, ""
 }
 
+// MatchDeniedSubscription reports whether sub matches any pattern in azure.deny_subscriptions.
+func (a AzureConfig) MatchDeniedSubscription(sub string) (bool, string) {
+	if sub == "" {
+		return false, ""
+	}
+	for _, pat := range a.DenySubscriptions {
+		ok, err := path.Match(pat, sub)
+		if err == nil && ok {
+			return true, pat
+		}
+	}
+	return false, ""
+}
+
+// MatchDeniedTenant reports whether tenant matches any pattern in azure.deny_tenants.
+func (a AzureConfig) MatchDeniedTenant(tenant string) (bool, string) {
+	if tenant == "" {
+		return false, ""
+	}
+	for _, pat := range a.DenyTenants {
+		ok, err := path.Match(pat, tenant)
+		if err == nil && ok {
+			return true, pat
+		}
+	}
+	return false, ""
+}
+
+// IsProfileDenied reports whether prof violates either deny_subscriptions or deny_tenants.
+func (a AzureConfig) IsProfileDenied(prof AzureProfile) (bool, string) {
+	if ok, pat := a.MatchDeniedSubscription(prof.Subscription); ok {
+		return true, fmt.Sprintf("subscription %q matches deny_subscriptions pattern %q", prof.Subscription, pat)
+	}
+	if ok, pat := a.MatchDeniedTenant(prof.Tenant); ok {
+		return true, fmt.Sprintf("tenant %q matches deny_tenants pattern %q", prof.Tenant, pat)
+	}
+	return false, ""
+}
+
+// IsResourceAllowed reports whether the requested Azure resource audience is permitted by prof.AllowedResources.
+// When AllowedResources is empty, all resources are allowed.
+func (p AzureProfile) IsResourceAllowed(resource string) bool {
+	if len(p.AllowedResources) == 0 {
+		return true
+	}
+	norm := strings.TrimRight(strings.ToLower(strings.TrimSpace(resource)), "/")
+	for _, pat := range p.AllowedResources {
+		normPat := strings.TrimRight(strings.ToLower(strings.TrimSpace(pat)), "/")
+		if ok, err := path.Match(normPat, norm); err == nil && ok {
+			return true
+		}
+	}
+	return false
+}
+
 // MatchRules merges all path rules matching workDir in order (legacy AWS-only helper).
 func (c *Config) MatchRules(workDir string) ProviderRule {
 	return c.MatchAllRules(workDir).AWS
@@ -527,6 +654,7 @@ func (c *Config) MatchAllRules(workDir string) MatchedRules {
 		if matchWorkDir(rule.Match, cleanDir) {
 			mergeProviderRule(&merged.AWS, rule.AWS)
 			mergeProviderRule(&merged.GCP, rule.GCP)
+			mergeProviderRule(&merged.Azure, rule.Azure)
 		}
 	}
 	return merged

@@ -17,6 +17,7 @@ import (
 	"github.com/jindrichskupa/garm/internal/notify"
 	"github.com/jindrichskupa/garm/internal/provider"
 	awsprov "github.com/jindrichskupa/garm/internal/provider/aws"
+	azureprov "github.com/jindrichskupa/garm/internal/provider/azure"
 	gcpprov "github.com/jindrichskupa/garm/internal/provider/gcp"
 	"github.com/jindrichskupa/garm/internal/server"
 	"github.com/jindrichskupa/garm/internal/session"
@@ -54,6 +55,7 @@ func newServeCmd(opts *rootOpts) *cobra.Command {
 			reg := provider.NewRegistry(
 				awsprov.New(cfg.AWS),
 				gcpprov.New(cfg.GCP),
+				azureprov.New(cfg.Azure),
 			)
 			mgr := session.NewManager(cfg, reg)
 			notifier := notify.New(cfg.Notifications, func(err error) {
@@ -131,6 +133,7 @@ func newServeCmd(opts *rootOpts) *cobra.Command {
 
 				reg.Set(awsprov.New(newCfg.AWS))
 				reg.Set(gcpprov.New(newCfg.GCP))
+				reg.Set(azureprov.New(newCfg.Azure))
 				mgr.UpdateConfig(newCfg)
 				notifier.UpdateConfig(newCfg.Notifications)
 				srv.UpdateConfig(newCfg)
@@ -143,6 +146,7 @@ func newServeCmd(opts *rootOpts) *cobra.Command {
 					"aws_backend", newCfg.AWS.Backend,
 					"aws_profiles", len(newCfg.AWS.Profiles),
 					"gcp_profiles", len(newCfg.GCP.Profiles),
+					"azure_profiles", len(newCfg.Azure.Profiles),
 				)
 				return newCfg, nil
 			}
@@ -190,6 +194,7 @@ func newServeCmd(opts *rootOpts) *cobra.Command {
 				"aws_backend", cfg.AWS.Backend,
 				"aws_profiles", len(cfg.AWS.Profiles),
 				"gcp_profiles", len(cfg.GCP.Profiles),
+				"azure_profiles", len(cfg.Azure.Profiles),
 			)
 
 			<-ctx.Done()

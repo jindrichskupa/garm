@@ -245,8 +245,13 @@ func NewAgent(socketPath, httpAddr, token string) *AgentClient {
 	}
 }
 
-// FetchCredential calls GET /v1/{provider}/{profile} and returns raw credential_process JSON bytes.
+// FetchCredential calls GET /v1/{provider}/{profile} and returns raw credential JSON bytes.
 func (c *AgentClient) FetchCredential(ctx context.Context, prov, profile string) ([]byte, error) {
+	return c.FetchCredentialWithResource(ctx, prov, profile, "")
+}
+
+// FetchCredentialWithResource calls GET /v1/{provider}/{profile}[?resource=...] and returns raw JSON bytes.
+func (c *AgentClient) FetchCredentialWithResource(ctx context.Context, prov, profile, resource string) ([]byte, error) {
 	if c.token == "" {
 		return nil, errors.New("GARM_TOKEN is not set (run commands via `garm run`)")
 	}
@@ -255,6 +260,9 @@ func (c *AgentClient) FetchCredential(ctx context.Context, prov, profile string)
 	}
 
 	path := fmt.Sprintf("/v1/%s/%s", url.PathEscape(prov), url.PathEscape(profile))
+	if res := strings.TrimSpace(resource); res != "" {
+		path += "?resource=" + url.QueryEscape(res)
+	}
 
 	var unixErr error
 	if c.socketPath != "" {
