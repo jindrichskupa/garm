@@ -10,7 +10,7 @@
 
 - **Agent Plane** (`~/.local/state/garm/agent.sock` + optional `127.0.0.1:17492`):
   - Serves `GET /v1/{provider}/{profile}` authenticated by an opaque per-session bearer token (`GARM_TOKEN`, stored only as SHA-256 in `garmd`).
-  - Inside a sandbox (e.g. Claude Code `sandbox.network.allowUnixSockets`), allow **only** `agent.sock` while blocking `credsd`, `~/.aws`, and `admin.sock`.
+  - Inside a sandbox (e.g. Claude Code `sandbox.network.allowUnixSockets`), allow **only** `agent.sock` while blocking `credsd`, `~/.aws`, `~/.config/gcloud`, `~/.azure`, and `admin.sock` (see [Agent Isolation & Anti-Bypass Guide](docs/agent-isolation.md)).
 - **Admin Plane** (`~/.local/state/garm/admin.sock`, `0600` Unix socket only):
   - Used by `garm run`, admin CLI commands (`ls`, `grant`, `revoke`, `pause`, `asks`, `approve`, `deny`, `logs`, `status`, `reload`), and the interactive `garm ui` Bubble Tea TUI.
 - **Cloud Providers (`aws`, `gcp`, `azure`)**:
@@ -162,6 +162,23 @@ garm run --allow azure:dev --azure-profile dev -- sh -c 'az login --identity && 
 # Or fetch a token for a specific resource audience:
 garm cred azure dev --resource https://storage.azure.com/ --raw
 ```
+
+## Documentation
+
+- **[AWS Setup & Usage](docs/aws.md)** — `credsd` vs `aws-cli`, AWS SSO, `role_arn` + session policies, Terraform `aws` / `s3` backend
+- **[GCP Setup & Usage](docs/gcp.md)** — `gcloud`, service-account impersonation, loopback GCE metadata shim, Terraform `google` / `gcs` backend
+- **[Azure Setup & Usage](docs/azure.md)** — `az`, `IDENTITY_ENDPOINT` / `MSI_ENDPOINT`, `allowed_resources` guards, Terraform `azurerm` / Azure SDKs
+- **[Configuration & Multi-Cloud Guide](docs/configuration.md)** — complete `config.yaml` reference, multi-cloud `rules:`, `garm run` flags, interactive macOS approval dialogs, runtime grants/kill-switch
+- **[Agent Isolation & Anti-Bypass Guide](docs/agent-isolation.md)** — locking down Claude Code and Antigravity CLI (`agy`) with sandboxes and `PreToolUse` hooks
+
+## Hardening Agents (Preventing Bypass)
+
+`garm run` isolates environment variables, but agents also need sandbox and `PreToolUse` hook rules so they cannot read `~/.aws`, `~/.config/gcloud`, `~/.azure`, `credsd`, or `admin.sock` directly, `unset` `garm`'s env vars, or escape the sandbox.
+
+See **[docs/agent-isolation.md](docs/agent-isolation.md)** for ready-to-use hardening configs, `PreToolUse` hooks, and a verification checklist for:
+- **Claude Code** (`sandbox.allowUnsandboxedCommands: false`, `sandbox.filesystem.denyRead`, `sandbox.network.allowUnixSockets`, `permissions.deny`, and `PreToolUse` hook)
+- **Antigravity CLI (`agy`)** (`PreToolUse` hook in `~/.gemini/config/hooks.json` with path/env blocks and `BypassSandbox` `force_ask` / `deny` policy)
+- **Wrapper setup** (shell aliases and `dictator` `DICTATOR_WRAPPER`)
 
 ## Admin Commands & Interactive TUI
 
